@@ -442,6 +442,71 @@ install_plugins() {
 {{- end}}
   check_plugins
 }
+{{- if and .Cursor .Cursor.Plugins}}
+
+cursor_plugin_dir="$HOME/.cursor/plugins/local"
+
+cursor_plugin_manifest() {
+  local dir="$1" version="$2"
+  if [ ! -f "$dir/.cursor-plugin/plugin.json" ]; then
+    echo "cc-remote: Cursor plugin at $dir lacks .cursor-plugin/plugin.json" >&2
+    exit 1
+  fi
+  if ! jq -se 'length == 1 and (.[0] | type == "object") and (.[0].name | type == "string" and length > 0)' "$dir/.cursor-plugin/plugin.json" > /dev/null; then
+    echo "cc-remote: $dir/.cursor-plugin/plugin.json is not one JSON object with a name" >&2
+    exit 1
+  fi
+  if [ -n "$version" ] && ! jq -se --arg version "$version" 'length == 1 and .[0].version == $version' "$dir/.cursor-plugin/plugin.json" > /dev/null; then
+    echo "cc-remote: Cursor plugin at $dir is not at version $version" >&2
+    exit 1
+  fi
+}
+
+install_cursor_plugin() {
+  local name="$1" repo="$2" ref="$3" subpath="$4" access="$5" version="$6"
+  local dir="$cursor_plugin_dir/$name" pin="$repo $ref $subpath" repo_dir stage
+  if [ "$(cat "$dir/.cc-remote-pin" 2> /dev/null)" = "$pin" ] && [ -f "$dir/.cursor-plugin/plugin.json" ]; then
+    cursor_plugin_manifest "$dir" "$version"
+    return
+  fi
+  repo_dir="$(mktemp -d "$tmp_dir/cursor-repo.XXXXXX")"
+  stage="$(mktemp -d "$tmp_dir/cursor-plugin.XXXXXX")"
+  git init -q "$repo_dir"
+  if [ "$access" = private ]; then
+    with_github_token git -C "$repo_dir" fetch -q --depth 1 "https://github.com/$repo.git" "$ref"
+  else
+    git -C "$repo_dir" fetch -q --depth 1 "https://github.com/$repo.git" "$ref"
+  fi
+  if [ -n "$subpath" ]; then
+    git -C "$repo_dir" archive "FETCH_HEAD:$subpath" | tar -x -C "$stage"
+  else
+    git -C "$repo_dir" archive FETCH_HEAD | tar -x -C "$stage"
+  fi
+  cursor_plugin_manifest "$stage" "$version"
+  printf '%s\n' "$pin" > "$stage/.cc-remote-pin"
+  mkdir -p "$cursor_plugin_dir"
+  rm -rf "$dir"
+  mv "$stage" "$dir"
+  rm -rf "$repo_dir"
+}
+
+verify_cursor_plugin() {
+  local name="$1" repo="$2" ref="$3" subpath="$4" version="$5"
+  local dir="$cursor_plugin_dir/$name" pin="$repo $ref $subpath" bin
+  shift 5
+  if [ "$(cat "$dir/.cc-remote-pin" 2> /dev/null)" != "$pin" ]; then
+    echo "cc-remote: Cursor plugin $name is not installed at $repo $ref" >&2
+    exit 1
+  fi
+  cursor_plugin_manifest "$dir" "$version"
+  for bin in "$@"; do
+    if [ ! -x "$dir/$bin" ]; then
+      echo "cc-remote: Cursor plugin $name has no executable $bin" >&2
+      exit 1
+    fi
+  done
+}
+{{- end}}
 
 uv_launcher() {
   local bin="$1" python="$2" spec="$3" arg uv
@@ -748,6 +813,60 @@ for name, path in zip(pairs[::2], pairs[1::2]):
         time.sleep(0.1)
 PY
 }
+{{- if .ProcessServices}}
+
+await_running_services() {
+  python3 - "$1" "$state_dir/services" "${@:2}" <<'PY'
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+timeout, log_dir, *names = sys.argv[1:]
+timeout = float(timeout)
+supervised = shutil.which("sprite-env") is not None
+
+
+def running(name, remaining):
+    try:
+        status = subprocess.run(["sprite-env", "services", "get", "cc-remote-" + name], capture_output=True, text=True, timeout=remaining).stdout
+        return json.loads(status)["state"]["status"] == "running"
+    except (subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        return False
+
+
+def locked(name):
+    path = os.path.join(log_dir, name + ".lock")
+    try:
+        st = os.stat(path)
+        with open("/proc/locks") as locks:
+            for line in locks:
+                fields = line.split()
+                if len(fields) < 6 or fields[1] != "FLOCK" or fields[3] != "WRITE":
+                    continue
+                major, minor, inode = fields[5].split(":")
+                if (int(major, 16), int(minor, 16), int(inode)) == (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino):
+                    return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+start = time.monotonic()
+for name in names:
+    while True:
+        remaining = timeout - (time.monotonic() - start)
+        if remaining <= 0:
+            print(f"cc-remote: service {name} did not start in {time.monotonic() - start:.1f}s (deadline {timeout:g}s); its log is {log_dir}/{name}.log", file=sys.stderr)
+            sys.exit(1)
+        if running(name, remaining) if supervised else locked(name):
+            break
+        time.sleep(0.1)
+PY
+}
+{{- end}}
 
 run_install() {
   local github_token plugins
@@ -802,6 +921,11 @@ run_install() {
   if [ "$(healthy_plugins "$plugins")" != "$(pinned)" ]; then
     install_plugins "$plugins"
   fi
+{{- end}}
+{{- with .Cursor}}
+{{- range .Plugins}}
+  install_cursor_plugin {{q .Name}} {{q .GitHub}} {{q .Ref}} {{q .Path}} {{if .Private}}private{{else}}public{{end}} {{q .Version}}
+{{- end}}
 {{- end}}
 {{- range .Python.User}}
 {{- $tool := .}}
@@ -897,7 +1021,12 @@ run_configure() {
   service {{q .Name}}{{if .Env}} env{{range $key, $value := .Env}} {{expand (printf "%s=%s" $key $value)}}{{end}}{{end}} "$executable"{{range slice .Command 1}} {{q .}}{{end}}
 {{- end}}
   start_services{{range .Services}} {{q .Name}}{{end}}
-  await_services {{.ReadyTimeout}}{{range .Services}} {{q .Name}} {{home .Ready}}{{end}}
+{{- if .SocketServices}}
+  await_services {{.ReadyTimeout}}{{range .SocketServices}} {{q .Name}} {{home .Ready}}{{end}}
+{{- end}}
+{{- if .ProcessServices}}
+  await_running_services {{.ReadyTimeout}}{{range .ProcessServices}} {{q .Name}}{{end}}
+{{- end}}
 {{- end}}
 {{- if .Cookiesync}}
   cookiesync install
@@ -1061,6 +1190,14 @@ verify_user() {
 {{- range .Bins}}
   verify_plugin_bin {{q $plugin.ID}} {{q .}} {{q (pluginRef $plugin)}} "$plugins"
 {{- end}}
+{{- end}}
+{{- end}}
+{{- with .Cursor}}
+{{- range .Plugins}}
+{{- if $.Closure}}
+  progress {{q (print "cursor_plugin:" .Name)}}
+{{- end}}
+  verify_cursor_plugin {{q .Name}} {{q .GitHub}} {{q .Ref}} {{q .Path}} {{q .Version}}{{range .Bins}} {{q .}}{{end}}
 {{- end}}
 {{- end}}
 {{- range .Python.User}}

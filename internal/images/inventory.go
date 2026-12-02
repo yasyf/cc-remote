@@ -2,6 +2,7 @@ package images
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -17,7 +18,10 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const SchemaVersion = 1
+const (
+	SchemaVersion              = 1
+	defaultCursorWorkerService = "cursor-agent-worker"
+)
 
 type Format string
 
@@ -59,6 +63,7 @@ type Inventory struct {
 	Links        []string           `yaml:"links"`
 	Python       Python             `yaml:"python"`
 	Claude       Claude             `yaml:"claude"`
+	Cursor       *Cursor            `yaml:"cursor"`
 	CodexRuntime *CodexRuntime      `yaml:"codexRuntime"`
 	CaptainHook  *CaptainHook       `yaml:"captainHook"`
 	Cookiesync   *Cookiesync        `yaml:"cookiesync"`
@@ -149,6 +154,40 @@ type Plugin struct {
 	Bins    []string `yaml:"bins"`
 }
 
+type Cursor struct {
+	Agent   *CursorAgent   `yaml:"agent"`
+	Plugins []CursorPlugin `yaml:"plugins"`
+	Worker  *CursorWorker  `yaml:"worker"`
+}
+
+type CursorAgent struct {
+	Version string            `yaml:"version"`
+	URL     string            `yaml:"url"`
+	SHA256  string            `yaml:"sha256"`
+	SHA512  string            `yaml:"sha512"`
+	Format  Format            `yaml:"format"`
+	Bins    map[string]string `yaml:"bins"`
+	Verify  []string          `yaml:"verify"`
+}
+
+type CursorPlugin struct {
+	Name    string   `yaml:"name"`
+	GitHub  string   `yaml:"github"`
+	Ref     string   `yaml:"ref"`
+	Path    string   `yaml:"path"`
+	Version string   `yaml:"version"`
+	Private bool     `yaml:"private"`
+	Bins    []string `yaml:"bins"`
+}
+
+type CursorWorker struct {
+	Name  string            `yaml:"name"`
+	Pool  string            `yaml:"pool"`
+	Args  []string          `yaml:"args"`
+	Ready string            `yaml:"ready"`
+	Env   map[string]string `yaml:"env"`
+}
+
 type CodexRuntime struct {
 	Version string   `yaml:"version"`
 	URL     string   `yaml:"url"`
@@ -182,6 +221,7 @@ type Configure struct {
 type Profile struct {
 	Tools   []Artifact `yaml:"tools"`
 	Prepare []string   `yaml:"prepare"`
+	Cursor  *Cursor    `yaml:"cursor"`
 }
 
 func Load(file string) (Inventory, error) {
@@ -252,6 +292,7 @@ func (inv Inventory) Validate() error {
 		inv.validateArtifacts,
 		inv.validatePython,
 		inv.validateClaude,
+		inv.validateCursor,
 		inv.validateExtras,
 		inv.validateServices,
 	}
@@ -408,6 +449,25 @@ func (inv Inventory) validateArtifacts() error {
 			return err
 		}
 	}
+	if inv.Cursor != nil {
+		if inv.Cursor.Agent != nil {
+			if err := validateCursorAgent("cursor.agent", *inv.Cursor.Agent); err != nil {
+				return err
+			}
+			artifact := inv.Cursor.Agent.artifact()
+			if err := claim(userBins, artifact.links(), "cursor.agent"); err != nil {
+				return err
+			}
+			if err := userDirs.take(artifact.destination(false), "cursor.agent"); err != nil {
+				return err
+			}
+		}
+		if len(inv.Cursor.Plugins) > 0 {
+			if err := userDirs.take(destination{"$HOME", ".cursor/plugins/local"}, "cursor.plugins"); err != nil {
+				return err
+			}
+		}
+	}
 	for _, name := range slices.Sorted(maps.Keys(inv.Profiles)) {
 		if !namePattern.MatchString(name) {
 			return fmt.Errorf("profiles: %q is not a profile name", name)
@@ -425,6 +485,29 @@ func (inv Inventory) validateArtifacts() error {
 			}
 			if err := profileDirs.take(artifact.destination(false), owner); err != nil {
 				return err
+			}
+		}
+		if cur := inv.Profiles[name].Cursor; cur != nil {
+			where := "profiles." + name + ".cursor"
+			if cur.Agent != nil {
+				if inv.Cursor != nil && inv.Cursor.Agent != nil {
+					return fmt.Errorf("%s.agent: base cursor.agent is already configured", where)
+				}
+				if err := validateCursorAgent(where+".agent", *cur.Agent); err != nil {
+					return err
+				}
+				artifact := cur.Agent.artifact()
+				if err := claim(profileBins, artifact.links(), where+".agent"); err != nil {
+					return err
+				}
+				if err := profileDirs.take(artifact.destination(false), where+".agent"); err != nil {
+					return err
+				}
+			}
+			if len(cur.Plugins) > 0 && (inv.Cursor == nil || len(inv.Cursor.Plugins) == 0) {
+				if err := profileDirs.take(destination{"$HOME", ".cursor/plugins/local"}, where+".plugins"); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -582,8 +665,89 @@ func (a Artifact) dir() string {
 	return a.Name + "-" + a.Version
 }
 
+func (a CursorAgent) artifact() Artifact {
+	return Artifact{
+		Name:    "cursor-agent",
+		Version: a.Version,
+		URL:     a.URL,
+		SHA256:  a.SHA256,
+		SHA512:  a.SHA512,
+		Format:  a.Format,
+		Bins:    a.Bins,
+		Verify:  a.Verify,
+	}
+}
+
+func (w CursorWorker) serviceName() string {
+	return cmp.Or(w.Name, defaultCursorWorkerService)
+}
+
+func (w CursorWorker) service() Service {
+	return Service{
+		Name:    w.serviceName(),
+		Command: slices.Concat([]string{"cursor-agent", "worker", "--pool", w.Pool, "start"}, w.Args),
+		Ready:   w.Ready,
+		Env:     w.Env,
+	}
+}
+
+func (inv Inventory) effectiveCursor(profile string) *Cursor {
+	base := inv.Cursor
+	prof := inv.Profiles[profile].Cursor
+	switch {
+	case base == nil && prof == nil:
+		return nil
+	case base == nil:
+		out := *prof
+		out.Plugins = slices.Clone(prof.Plugins)
+		return &out
+	case prof == nil:
+		out := *base
+		out.Plugins = slices.Clone(base.Plugins)
+		return &out
+	}
+	out := Cursor{
+		Agent:   base.Agent,
+		Plugins: slices.Concat(base.Plugins, prof.Plugins),
+		Worker:  base.Worker,
+	}
+	if prof.Agent != nil {
+		out.Agent = prof.Agent
+	}
+	if prof.Worker != nil {
+		out.Worker = prof.Worker
+	}
+	return &out
+}
+
+func (inv Inventory) effectiveTools(profile string) []Artifact {
+	tools := slices.Concat(inv.Tools, inv.Profiles[profile].Tools)
+	if cur := inv.effectiveCursor(profile); cur != nil && cur.Agent != nil {
+		tools = append(tools, cur.Agent.artifact())
+	}
+	return tools
+}
+
+func (inv Inventory) effectiveServices(profile string) []Service {
+	services := slices.Clone(inv.Services)
+	if cur := inv.effectiveCursor(profile); cur != nil && cur.Worker != nil {
+		services = append(services, cur.Worker.service())
+	}
+	return services
+}
+
+func (inv Inventory) PrivateSources(profile string) bool {
+	if slices.ContainsFunc(inv.Claude.Marketplaces, func(m Marketplace) bool { return m.Private }) {
+		return true
+	}
+	if cur := inv.effectiveCursor(profile); cur != nil {
+		return slices.ContainsFunc(cur.Plugins, func(p CursorPlugin) bool { return p.Private })
+	}
+	return false
+}
+
 func (inv Inventory) ToolDir(profile, name string) (string, error) {
-	for _, a := range slices.Concat(inv.Tools, inv.Profiles[profile].Tools) {
+	for _, a := range inv.effectiveTools(profile) {
 		if a.Name == name {
 			return a.destination(false).dir, nil
 		}
@@ -683,6 +847,106 @@ func (inv Inventory) validateClaude() error {
 	for _, key := range slices.Sorted(maps.Keys(inv.Claude.Env)) {
 		if err := inv.validateEnv("claude.env", key, inv.Claude.Env[key]); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func validateCursorAgent(where string, agent CursorAgent) error {
+	artifact := agent.artifact()
+	if err := artifact.validate(where, false); err != nil {
+		return err
+	}
+	if _, ok := artifact.bins()["cursor-agent"]; !ok {
+		return fmt.Errorf("%s: bins must include %q", where, "cursor-agent")
+	}
+	return nil
+}
+
+func (inv Inventory) validateCursor() error {
+	serviceNames := map[string]bool{}
+	for _, service := range inv.Services {
+		serviceNames[service.Name] = true
+	}
+	if inv.Cursor != nil {
+		provides := inv.Cursor.Agent != nil || inv.provides("cursor-agent")
+		if err := inv.validateCursorBlock("cursor", *inv.Cursor, nil, provides, serviceNames); err != nil {
+			return err
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(inv.Profiles)) {
+		cur := inv.Profiles[name].Cursor
+		if cur == nil {
+			continue
+		}
+		provides := cur.Agent != nil || (inv.Cursor != nil && inv.Cursor.Agent != nil) || inv.provides("cursor-agent") || providesIn(inv.Profiles[name].Tools, "cursor-agent")
+		if err := inv.validateCursorBlock("profiles."+name+".cursor", *cur, inv.Cursor, provides, serviceNames); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (inv Inventory) validateCursorBlock(where string, cur Cursor, base *Cursor, providesAgent bool, serviceNames map[string]bool) error {
+	if cur.Agent == nil && len(cur.Plugins) == 0 && cur.Worker == nil {
+		return fmt.Errorf("%s: set at least one of agent, plugins, or worker", where)
+	}
+	if cur.Agent != nil && inv.providesSystem("cursor-agent") {
+		return fmt.Errorf("%s.agent: bin %q is already installed by system", where, "cursor-agent")
+	}
+	if !providesAgent {
+		return fmt.Errorf("%s: no cursor.agent, system, or tools artifact provides the cursor-agent bin", where)
+	}
+	seen := map[string]bool{}
+	if base != nil {
+		for _, plugin := range base.Plugins {
+			seen[plugin.Name] = true
+		}
+	}
+	for _, plugin := range cur.Plugins {
+		pwhere := where + ".plugins[" + plugin.Name + "]"
+		switch {
+		case !namePattern.MatchString(plugin.Name):
+			return fmt.Errorf("%s: name is not a plugin name", pwhere)
+		case seen[plugin.Name]:
+			return fmt.Errorf("%s: duplicate plugin", pwhere)
+		case !githubPattern.MatchString(plugin.GitHub):
+			return fmt.Errorf("%s: github %q is not owner/repo", pwhere, plugin.GitHub)
+		case !refPattern.MatchString(plugin.Ref):
+			return fmt.Errorf("%s: ref %q is not a 40-digit commit", pwhere, plugin.Ref)
+		case plugin.Path != "" && !relative(plugin.Path):
+			return fmt.Errorf("%s: path %q is not a clean relative path", pwhere, plugin.Path)
+		case plugin.Version != "" && !versionPattern.MatchString(plugin.Version):
+			return fmt.Errorf("%s: version %q is not a version", pwhere, plugin.Version)
+		}
+		for _, bin := range plugin.Bins {
+			if !relative(bin) {
+				return fmt.Errorf("%s: bin %q is not a clean path relative to the plugin root", pwhere, bin)
+			}
+		}
+		seen[plugin.Name] = true
+	}
+	if worker := cur.Worker; worker != nil {
+		wwhere := where + ".worker"
+		switch {
+		case worker.Name != "" && !namePattern.MatchString(worker.Name):
+			return fmt.Errorf("%s: name %q is not a service name", wwhere, worker.Name)
+		case serviceNames[worker.serviceName()]:
+			return fmt.Errorf("%s: service %q is already defined under services", wwhere, worker.serviceName())
+		case !namePattern.MatchString(worker.Pool):
+			return fmt.Errorf("%s: pool %q is not a pool name", wwhere, worker.Pool)
+		case worker.Ready != "" && !relative(worker.Ready):
+			return fmt.Errorf("%s: ready %q is not a clean socket path relative to the home directory", wwhere, worker.Ready)
+		}
+		for _, arg := range worker.Args {
+			if strings.TrimSpace(arg) == "" {
+				return fmt.Errorf("%s: args contains an empty argument", wwhere)
+			}
+		}
+		for _, key := range slices.Sorted(maps.Keys(worker.Env)) {
+			if err := inv.validateEnv(wwhere+".env", key, worker.Env[key]); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -804,16 +1068,15 @@ func (inv Inventory) validateEnv(where, key, value string) error {
 }
 
 func (inv Inventory) provides(bin string) bool {
-	for _, artifact := range slices.Concat(inv.System, inv.Tools) {
-		if _, ok := artifact.bins()[bin]; ok {
-			return true
-		}
-	}
-	return false
+	return providesIn(inv.System, bin) || providesIn(inv.Tools, bin)
 }
 
 func (inv Inventory) providesSystem(bin string) bool {
-	return slices.ContainsFunc(inv.System, func(a Artifact) bool {
+	return providesIn(inv.System, bin)
+}
+
+func providesIn(artifacts []Artifact, bin string) bool {
+	return slices.ContainsFunc(artifacts, func(a Artifact) bool {
 		_, ok := a.bins()[bin]
 		return ok
 	})

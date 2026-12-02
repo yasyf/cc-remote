@@ -338,7 +338,7 @@ func TestHomeTreesForBranchMarketplacesWithoutPlugins(t *testing.T) {
 		{exposeCopy, required, ".claude/plugins/known_marketplaces.json"},
 		{exposeCopy, required, ".claude/settings.json"},
 	}
-	if got := homeTrees(inventory, nil); !slices.Equal(got, want) {
+	if got := homeTrees(inventory, nil, nil); !slices.Equal(got, want) {
 		t.Errorf("homeTrees = %v, want %v", got, want)
 	}
 }

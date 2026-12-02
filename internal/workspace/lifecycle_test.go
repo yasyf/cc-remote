@@ -1171,6 +1171,35 @@ func TestTheInstallReadsTheTokenOnlyForPrivateMarketplaces(t *testing.T) {
 	}
 }
 
+func TestTheInstallReadsTheTokenForPrivateCursorPluginsOnlyWhenOptedIn(t *testing.T) {
+	cursorBlock := "\n    cursor:\n      agent: { version: 1.0.0, url: https://example.com/cursor-agent, sha256: " + sha + ", format: binary }\n      plugins:\n        - { name: private-kit, github: owner/private-kit, ref: " + commit + ", private: true }\n"
+	for _, tt := range []struct {
+		name      string
+		profile   string
+		wantToken string
+	}{
+		{name: "sibling profile without cursor reads no token", profile: "cursor-worker", wantToken: ""},
+		{name: "opted-in profile with private cursor plugin reads token", profile: "lean", wantToken: token},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			inv := "version: 1\nsystem:\n  - { name: claude, version: 2.0.0, url: https://example.com/claude, sha256: " + sha + ", format: binary }\nprofiles:\n  " + tt.profile + ":" + cursorBlock + "configure:\n  env: [WEB_PORT]\n"
+			h := build(t, false, inv, "{}", providers.Traits{})
+			if _, err := h.session.Create(context.Background(), "ws-1", Source{Ref: "main"}); err != nil {
+				t.Fatal(err)
+			}
+			order := h.ordered(0, installs)
+			if got := h.machine.stdins["ws-1"][order[0]]; got != tt.wantToken {
+				t.Errorf("the install read %q on stdin; want %q", got, tt.wantToken)
+			}
+			for i, script := range h.machine.scripts["ws-1"] {
+				if strings.Contains(script, token) {
+					t.Errorf("script %d carries the token", i)
+				}
+			}
+		})
+	}
+}
+
 func TestAPayloadIsStagedAndMountedBeforeTheToolsAndHandedToTheInstall(t *testing.T) {
 	h := newPayloadHarness(t)
 	if _, err := h.session.Create(context.Background(), "ws-1", Source{Ref: "main"}); err != nil {
