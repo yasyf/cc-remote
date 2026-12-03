@@ -142,13 +142,15 @@ system:
 		t.Fatal(err)
 	}
 
-	runCase := func(t *testing.T, failScrub bool) ([]string, string, bool, string, error) {
+	runCase := func(t *testing.T, failScrub bool) ([]string, string, bool, bool, string, error) {
 		t.Helper()
 		var mu sync.Mutex
 		var cmds []string
 		var savedName string
 		var destroyed bool
 		var createFrom string
+		var sandboxPolls int
+		var savedHydrated bool
 		uploads := map[string]string{}
 		uploaded := map[string][]byte{}
 		exitCodes := map[int]int{}
@@ -168,11 +170,15 @@ system:
 				createFrom = body.From
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"sandbox": map[string]any{"id": "sb_build", "name": "build", "state": "ready", "hydrated": true},
+					"sandbox": map[string]any{"id": "sb_build", "name": "build", "state": "ready", "hydrated": false},
 				})
 			case r.Method == http.MethodGet && r.URL.Path == "/sandboxes/sb_build":
+				mu.Lock()
+				sandboxPolls++
+				hydrated := sandboxPolls >= 3
+				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"sandbox": map[string]any{"id": "sb_build", "name": "build", "state": "ready", "hydrated": true},
+					"sandbox": map[string]any{"id": "sb_build", "name": "build", "state": "ready", "hydrated": hydrated},
 				})
 			case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sb_build/files/upload-url":
 				var body struct {
@@ -241,6 +247,7 @@ system:
 				_ = json.NewDecoder(r.Body).Decode(&body)
 				mu.Lock()
 				savedName = body.Name
+				savedHydrated = sandboxPolls >= 3
 				mu.Unlock()
 				w.WriteHeader(http.StatusAccepted)
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -281,20 +288,23 @@ system:
 		var out bytes.Buffer
 		runErr := buildBoatSnapshot(t.Context(), cfg, p, "lean", helperFile, &out, io.Discard)
 		mu.Lock()
-		gotFrom, gotCmds, gotSaved, gotDestroyed := createFrom, slices.Clone(cmds), savedName, destroyed
+		gotFrom, gotCmds, gotSaved, gotHydrated, gotDestroyed := createFrom, slices.Clone(cmds), savedName, savedHydrated, destroyed
 		mu.Unlock()
 		if gotFrom != "" {
 			t.Errorf("CreateFresh sent from=%q, want empty", gotFrom)
 		}
-		return gotCmds, gotSaved, gotDestroyed, out.String(), runErr
+		return gotCmds, gotSaved, gotHydrated, gotDestroyed, out.String(), runErr
 	}
 
-	cmds, saved, destroyed, stdout, err := runCase(t, false)
+	cmds, saved, savedHydrated, destroyed, stdout, err := runCase(t, false)
 	if err != nil {
 		t.Fatalf("buildBoatSnapshot = %v", err)
 	}
 	if saved != wantSnapshot || strings.TrimSpace(stdout) != wantSnapshot {
 		t.Errorf("saved=%q stdout=%q, want %q", saved, stdout, wantSnapshot)
+	}
+	if !savedHydrated {
+		t.Error("buildBoatSnapshot saved snapshot before sandbox hydrated")
 	}
 	if !destroyed {
 		t.Error("build sandbox was not destroyed after saving snapshot")
@@ -316,7 +326,7 @@ system:
 		}
 	}
 
-	_, failedSaved, failedDestroyed, _, err := runCase(t, true)
+	_, failedSaved, _, failedDestroyed, _, err := runCase(t, true)
 	if err == nil || !strings.Contains(err.Error(), "scrub snapshot") {
 		t.Fatalf("scrub failure = %v, want scrub error", err)
 	}

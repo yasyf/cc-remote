@@ -315,6 +315,9 @@ func (p *Provider) SaveSnapshot(ctx context.Context, sandboxID, name string) (Sa
 	if !snapshotName.MatchString(name) {
 		return SavedSnapshot{}, fmt.Errorf("boat snapshot name %q must be 1 to 63 lowercase letters, digits, and hyphens starting with a letter or digit", name)
 	}
+	if err := p.waitHydrated(ctx, sandboxID); err != nil {
+		return SavedSnapshot{}, err
+	}
 	body := struct {
 		SandboxID string `json:"sandboxId"`
 		Name      string `json:"name"`
@@ -405,7 +408,7 @@ func (p *Provider) Wake(ctx context.Context, id string) error {
 		if err := p.doJSON(ctx, http.MethodPost, "/sandboxes/"+url.PathEscape(id)+"/resume", nil, nil, nil); err != nil {
 			return fmt.Errorf("resume boat sandbox %s: %w", id, err)
 		}
-	case "init", "provisioning", "provisioned", "cloning", "ready", "idle", "running":
+	case "init", "provisioning", "provisioned", "cloning":
 	default:
 		return fmt.Errorf("boat sandbox %s is %s, which wake does not resume", id, box.State)
 	}
@@ -422,6 +425,9 @@ func (p *Provider) Suspend(ctx context.Context, id string) error {
 		return nil
 	}
 	if box.State != "archiving" {
+		if err := p.waitBoxHydrated(ctx, id, box); err != nil {
+			return err
+		}
 		if err := p.doJSON(ctx, http.MethodPost, "/sandboxes/"+url.PathEscape(id)+"/stop", nil, nil, nil); err != nil {
 			return fmt.Errorf("stop boat sandbox %s: %w", id, err)
 		}
@@ -514,10 +520,32 @@ func (p *Provider) waitArchived(ctx context.Context, id string) error {
 	}
 }
 
-func isReady(box sandboxRecord) bool {
-	if !box.Hydrated {
-		return false
+func (p *Provider) waitHydrated(ctx context.Context, id string) error {
+	box, err := p.getSandbox(ctx, id)
+	if err != nil {
+		return err
 	}
+	return p.waitBoxHydrated(ctx, id, box)
+}
+
+func (p *Provider) waitBoxHydrated(ctx context.Context, id string, box sandboxRecord) error {
+	for !box.Hydrated {
+		if box.State == "error" || box.State == "cancelled" {
+			return fmt.Errorf("boat sandbox %s entered state %s while waiting for hydration: %s", id, box.State, box.Error)
+		}
+		if err := p.sleep(ctx, pollInterval); err != nil {
+			return err
+		}
+		var err error
+		box, err = p.getSandbox(ctx, id)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isReady(box sandboxRecord) bool {
 	return box.State == "ready" || box.State == "idle" || box.State == "running"
 }
 

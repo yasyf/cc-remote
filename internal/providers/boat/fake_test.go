@@ -36,6 +36,8 @@ type fakeSandbox struct {
 	id           string
 	name         string
 	state        string
+	readyState   string
+	readyPolls   int
 	hydrated     bool
 	hydratePolls int
 	boxType      string
@@ -98,8 +100,13 @@ type fakeServer struct {
 	failFast503       int
 	rateLimit429      int
 	retryAfterSec     int
+	readyPolls        int
+	readyState        string
+	readyError        string
 	hydratePolls      int
 	hydrateError      string
+	stopHydrated      []bool
+	saveHydrated      []bool
 	reconnectOnce     bool
 	reconnected       bool
 	prompt409         bool
@@ -418,18 +425,9 @@ func (f *fakeServer) handleCreateSandbox(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	signer, hostKey := newHostKey()
-	state := "ready"
-	hydrated := true
-	if f.hydratePolls > 0 || f.hydrateError != "" {
-		state = "provisioning"
-		hydrated = false
-	}
 	box := &fakeSandbox{
 		id:           id,
 		name:         name,
-		state:        state,
-		hydrated:     hydrated,
-		hydratePolls: f.hydratePolls,
 		boxType:      boxType,
 		labels:       labels,
 		createdAt:    f.now,
@@ -438,6 +436,7 @@ func (f *fakeServer) handleCreateSandbox(w http.ResponseWriter, r *http.Request)
 		hostKey:      hostKey,
 		authorized:   map[string]bool{},
 	}
+	f.initSandboxState(box)
 	f.sandboxes[id] = box
 	f.detached[id] = map[int]*fakeDetached{}
 	f.prompts[id] = map[string]*fakePrompt{}
@@ -449,6 +448,28 @@ func (f *fakeServer) handleCreateSandbox(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+func (f *fakeServer) initSandboxState(box *fakeSandbox) {
+	target := f.readyState
+	if target == "" {
+		target = "ready"
+	}
+	box.readyState = target
+	box.readyPolls = f.readyPolls
+	box.hydratePolls = f.hydratePolls
+	box.errMsg = ""
+	switch {
+	case box.readyPolls > 0 || f.readyError != "":
+		box.state = "provisioning"
+		box.hydrated = false
+	case box.hydratePolls > 0 || f.hydrateError != "":
+		box.state = target
+		box.hydrated = false
+	default:
+		box.state = target
+		box.hydrated = true
+	}
+}
+
 func (f *fakeServer) handleGetSandbox(w http.ResponseWriter, id string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -457,22 +478,32 @@ func (f *fakeServer) handleGetSandbox(w http.ResponseWriter, id string) {
 		writeErr(w, http.StatusNotFound, "not_found", "missing sandbox")
 		return
 	}
-	if box.hydratePolls > 0 {
+	switch {
+	case box.readyPolls > 0:
+		box.readyPolls--
+		if box.readyPolls == 0 {
+			if f.readyError != "" {
+				box.state = "error"
+				box.errMsg = f.readyError
+			} else {
+				box.state = box.readyState
+				box.hydrated = box.hydratePolls == 0 && f.hydrateError == ""
+			}
+		}
+	case f.readyError != "" && box.state == "provisioning":
+		box.state = "error"
+		box.errMsg = f.readyError
+	case box.hydratePolls > 0 && box.state != "archived":
 		box.hydratePolls--
-		switch box.hydratePolls {
-		case 1:
-			box.state = "ready"
-			box.hydrated = false
-		case 0:
+		if box.hydratePolls == 0 {
 			if f.hydrateError != "" {
 				box.state = "error"
 				box.errMsg = f.hydrateError
 			} else {
-				box.state = "ready"
 				box.hydrated = true
 			}
 		}
-	} else if f.hydrateError != "" {
+	case f.hydrateError != "" && !box.hydrated && box.state != "archived":
 		box.state = "error"
 		box.errMsg = f.hydrateError
 	}
@@ -547,6 +578,7 @@ func (f *fakeServer) handleStopSandbox(w http.ResponseWriter, id string) {
 		writeErr(w, http.StatusNotFound, "not_found", "missing sandbox")
 		return
 	}
+	f.stopHydrated = append(f.stopHydrated, box.hydrated)
 	box.state = "archived"
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "sandbox": f.sandboxJSON(box)})
 }
@@ -562,8 +594,7 @@ func (f *fakeServer) handleResumeSandbox(w http.ResponseWriter, id string) {
 	signer, hostKey := newHostKey()
 	box.hostSigner = signer
 	box.hostKey = hostKey
-	box.state = "ready"
-	box.hydrated = true
+	f.initSandboxState(box)
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "sandbox": f.sandboxJSON(box)})
 }
 
@@ -855,10 +886,12 @@ func (f *fakeServer) handleSaveSnapshot(w http.ResponseWriter, r *http.Request) 
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if _, ok := f.sandboxes[body.SandboxID]; !ok {
+	box, ok := f.sandboxes[body.SandboxID]
+	if !ok {
 		writeErr(w, http.StatusNotFound, "not_found", "missing sandbox")
 		return
 	}
+	f.saveHydrated = append(f.saveHydrated, box.hydrated)
 	snap := &fakeSnapshot{name: body.Name, sourceID: body.SandboxID, status: "saving", polls: 1}
 	f.snapshots[body.Name] = snap
 	writeJSON(w, http.StatusAccepted, map[string]any{
@@ -1040,11 +1073,12 @@ func TestValidateSpec(t *testing.T) {
 	}
 }
 
-func TestCreateRetriesFailFastAndRateLimitAndPollsHydration(t *testing.T) {
+func TestCreateRetriesFailFastAndRateLimitAndPollsReadiness(t *testing.T) {
 	f := newFakeServer(t)
 	f.failFast503 = 1
 	f.rateLimit429 = 1
 	f.retryAfterSec = 3
+	f.readyPolls = 2
 	f.hydratePolls = 2
 	p, sleeps := f.provider(t)
 
@@ -1059,6 +1093,12 @@ func TestCreateRetriesFailFastAndRateLimitAndPollsHydration(t *testing.T) {
 	}
 	if machine.State != providers.StateRunning || machine.Deadline.IsZero() {
 		t.Errorf("machine = %+v, want running with deadline", machine)
+	}
+	f.mu.Lock()
+	hydrated := f.sandboxes[machine.ID].hydrated
+	f.mu.Unlock()
+	if hydrated {
+		t.Error("Create waited for hydration, want return as soon as sandbox is ready")
 	}
 	if len(f.createReqs) != 3 {
 		t.Fatalf("create attempts = %d, want 3 (429, 503 failFast, fallback)", len(f.createReqs))
@@ -1579,8 +1619,8 @@ func TestAttachSurvivesMidFrameEOFAndConnectionResetWithoutGapsOrDuplicates(t *t
 
 func TestCreateReadinessFailureReturnsAllocatedID(t *testing.T) {
 	f := newFakeServer(t)
-	f.hydratePolls = 1
-	f.hydrateError = "boot failed"
+	f.readyPolls = 1
+	f.readyError = "boot failed"
 	p, _ := f.provider(t)
 
 	var allocatedID string
@@ -1604,8 +1644,8 @@ func TestCreateReadinessFailureReturnsAllocatedID(t *testing.T) {
 	}
 
 	f.mu.Lock()
-	f.hydratePolls = 0
-	f.hydrateError = ""
+	f.readyPolls = 0
+	f.readyError = ""
 	f.mu.Unlock()
 	allocErr := errors.New("retain failed")
 	machine, err = p.Create(t.Context(), providers.Spec{
@@ -1649,5 +1689,99 @@ func TestPromptReturnsErrorOnFailedAndInterruptedStatus(t *testing.T) {
 				t.Errorf("done frame status = %q, want %q", gotStatus, status)
 			}
 		})
+	}
+}
+
+func TestCreateAndWakeReturnBeforeHydrationWhileSuspendAndSaveWaitForIt(t *testing.T) {
+	f := newFakeServer(t)
+	f.readyPolls = 1
+	f.hydratePolls = 3
+	p, _ := f.provider(t)
+
+	created, err := p.Create(t.Context(), providers.Spec{
+		Name:  "alpha",
+		Image: "cc-remote-lean-0123456789abcdef",
+		Size:  "large",
+	})
+	if err != nil {
+		t.Fatalf("Create = %v", err)
+	}
+	f.mu.Lock()
+	hydratedAfterCreate := f.sandboxes[created.ID].hydrated
+	f.mu.Unlock()
+	if hydratedAfterCreate {
+		t.Fatal("Create waited for hydration, want return on ready")
+	}
+
+	if err := p.Suspend(t.Context(), created.ID); err != nil {
+		t.Fatalf("Suspend = %v", err)
+	}
+	f.mu.Lock()
+	stopHydrated := slices.Clone(f.stopHydrated)
+	f.readyState = "idle"
+	f.mu.Unlock()
+	if !slices.Equal(stopHydrated, []bool{true}) {
+		t.Fatalf("stopHydrated = %v, want [true]", stopHydrated)
+	}
+
+	if err := p.Wake(t.Context(), created.ID); err != nil {
+		t.Fatalf("Wake = %v", err)
+	}
+	f.mu.Lock()
+	hydratedAfterWake := f.sandboxes[created.ID].hydrated
+	f.mu.Unlock()
+	if hydratedAfterWake {
+		t.Fatal("Wake waited for hydration, want return on idle")
+	}
+
+	fresh, err := p.CreateFresh(t.Context(), "builder", "large", nil)
+	if err != nil {
+		t.Fatalf("CreateFresh = %v", err)
+	}
+	f.mu.Lock()
+	hydratedAfterFresh := f.sandboxes[fresh.ID].hydrated
+	f.mu.Unlock()
+	if hydratedAfterFresh {
+		t.Fatal("CreateFresh waited for hydration, want return on idle")
+	}
+
+	snap, err := p.SaveSnapshot(t.Context(), fresh.ID, "cc-remote-lean-0123456789abcdef")
+	if err != nil {
+		t.Fatalf("SaveSnapshot = %v", err)
+	}
+	if snap.Status != "ready" {
+		t.Fatalf("snapshot = %+v, want ready", snap)
+	}
+	f.mu.Lock()
+	saveHydrated := slices.Clone(f.saveHydrated)
+	f.mu.Unlock()
+	if !slices.Equal(saveHydrated, []bool{true}) {
+		t.Fatalf("saveHydrated = %v, want [true]", saveHydrated)
+	}
+
+	f.mu.Lock()
+	f.readyPolls = 0
+	f.readyState = "ready"
+	f.hydratePolls = 2
+	f.hydrateError = "hydration failed"
+	f.stopHydrated = nil
+	f.saveHydrated = nil
+	f.mu.Unlock()
+
+	errBox, err := p.CreateFresh(t.Context(), "broken", "large", nil)
+	if err != nil {
+		t.Fatalf("CreateFresh(broken) = %v", err)
+	}
+	if err := p.Suspend(t.Context(), errBox.ID); err == nil || !strings.Contains(err.Error(), "hydration failed") {
+		t.Fatalf("Suspend(hydration error) = %v, want hydration failed", err)
+	}
+	if _, err := p.SaveSnapshot(t.Context(), errBox.ID, "cc-remote-lean-0123456789abcdef"); err == nil || !strings.Contains(err.Error(), "hydration failed") {
+		t.Fatalf("SaveSnapshot(hydration error) = %v, want hydration failed", err)
+	}
+	f.mu.Lock()
+	gotStops, gotSaves := len(f.stopHydrated), len(f.saveHydrated)
+	f.mu.Unlock()
+	if gotStops != 0 || gotSaves != 0 {
+		t.Errorf("failed hydration still called stop=%d save=%d, want 0, 0", gotStops, gotSaves)
 	}
 }
