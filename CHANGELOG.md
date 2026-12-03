@@ -10,6 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Sprite downloads read in 64 MiB ranges, since the Sprites `fs/read` endpoint now answers 502 to a larger response and every payload build failed fetching its archive.**
 
 ### Added
+- **`cc-remote attach <workspace> [--via rex|orca]` opens a recorded workspace
+  interactively with no worker or prompt.** Without `--via`, surface selection
+  follows the calling terminal (`REX_BLOCK` -> `rex`, `ORCA_TERMINAL_HANDLE` ->
+  `orca`, otherwise `rex`) and prints the surface and reason in JSON. On Rex,
+  `attach` wakes the machine so its SSH fragment is fresh, registers the host
+  with `rex hosts add` when missing, and opens a session labelled after the
+  workspace in its checkout directory unless one already exists. On Orca,
+  `attach` reports an already-paired environment as attached or reuses the
+  runtime, forward, pairing, and repo setup without starting a worker.
 - **Boat (`boat.dev`) machine provider, made the default in `examples/config.yaml`.**
   Provision Ubuntu 24.04 sandboxes directly over the Boat v1 HTTP API using
   `BOAT_API_KEY` or the macOS Keychain item `cc-remote-boat-api-key` (account
