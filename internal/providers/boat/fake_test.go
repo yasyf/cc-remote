@@ -2,11 +2,13 @@ package boat_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -79,28 +81,36 @@ type fakePrompt struct {
 type fakeServer struct {
 	server *httptest.Server
 
-	mu              sync.Mutex
-	token           string
-	authStatus      int
-	now             time.Time
-	nextID          int
-	nextPID         int
-	sandboxes       map[string]*fakeSandbox
-	deletions       map[string]*fakeDeletion
-	snapshots       map[string]*fakeSnapshot
-	detached        map[string]map[int]*fakeDetached
-	prompts         map[string]map[string]*fakePrompt
-	createReqs      []map[string]any
-	idempotencyKeys []string
-	failFast503     int
-	rateLimit429    int
-	retryAfterSec   int
-	hydratePolls    int
-	reconnectOnce   bool
-	reconnected     bool
-	prompt409       bool
-	sshListener     net.Listener
-	sshSandboxID    string
+	mu                sync.Mutex
+	token             string
+	authStatus        int
+	now               time.Time
+	nextID            int
+	nextPID           int
+	sandboxes         map[string]*fakeSandbox
+	deletions         map[string]*fakeDeletion
+	snapshots         map[string]*fakeSnapshot
+	detached          map[string]map[int]*fakeDetached
+	prompts           map[string]map[string]*fakePrompt
+	createReqs        []map[string]any
+	idempotencyKeys   []string
+	failFast503       int
+	rateLimit429      int
+	retryAfterSec     int
+	hydratePolls      int
+	reconnectOnce     bool
+	reconnected       bool
+	prompt409         bool
+	sshListener       net.Listener
+	sshSandboxID      string
+	uploadDir         string
+	uploads           map[string]string
+	uploadPaths       []string
+	uploadBytes       []int
+	uploadAuthHeaders []string
+	commandReqs       []map[string]any
+	killedPIDs        []int
+	attachScript      func(w http.ResponseWriter, r *http.Request, id string, pid, stdoutOff, stderrOff int) bool
 }
 
 func newFakeServer(t *testing.T) *fakeServer {
@@ -113,6 +123,8 @@ func newFakeServer(t *testing.T) *fakeServer {
 		snapshots: map[string]*fakeSnapshot{},
 		detached:  map[string]map[int]*fakeDetached{},
 		prompts:   map[string]map[string]*fakePrompt{},
+		uploadDir: t.TempDir(),
+		uploads:   map[string]string{},
 	}
 	f.server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(func() {
@@ -147,8 +159,11 @@ func (f *fakeServer) provider(t *testing.T) (*boat.Provider, *[]time.Duration) {
 		sleepMu.Lock()
 		sleeps = append(sleeps, d)
 		sleepMu.Unlock()
+		f.mu.Lock()
+		next := f.now.Add(d)
+		f.mu.Unlock()
 		ch := make(chan time.Time, 1)
-		ch <- f.now.Add(d)
+		ch <- next
 		return ch
 	}
 	return p, &sleeps
@@ -256,6 +271,13 @@ func (f *fakeServer) sandboxJSON(box *fakeSandbox) map[string]any {
 }
 
 func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/")
+	parts := strings.Split(path, "/")
+	if len(parts) == 2 && parts[0] == "uploads" && r.Method == http.MethodPut {
+		f.handleUploadPut(w, r, parts[1])
+		return
+	}
+
 	f.mu.Lock()
 	authStatus := f.authStatus
 	wantToken := f.token
@@ -268,9 +290,6 @@ func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "unauthorized", "missing bearer token")
 		return
 	}
-
-	path := strings.TrimPrefix(r.URL.Path, "/")
-	parts := strings.Split(path, "/")
 
 	switch {
 	case len(parts) == 1 && parts[0] == "sandboxes" && r.Method == http.MethodGet:
@@ -289,6 +308,10 @@ func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		f.handleResumeSandbox(w, parts[1])
 	case len(parts) == 3 && parts[0] == "sandboxes" && parts[2] == "sshkey" && r.Method == http.MethodPost:
 		f.handleSSHKey(w, r, parts[1])
+	case len(parts) == 4 && parts[0] == "sandboxes" && parts[2] == "files" && parts[3] == "upload-url" && r.Method == http.MethodPost:
+		f.handleUploadURL(w, r, parts[1])
+	case len(parts) == 3 && parts[0] == "sandboxes" && parts[2] == "files" && r.Method == http.MethodDelete:
+		f.handleDeleteFile(w, r, parts[1])
 	case len(parts) == 3 && parts[0] == "sandboxes" && parts[2] == "commands" && r.Method == http.MethodPost:
 		f.handleCommands(w, r, parts[1])
 	case len(parts) == 4 && parts[0] == "sandboxes" && parts[2] == "commands" && r.Method == http.MethodDelete:
@@ -558,18 +581,95 @@ func (f *fakeServer) handleSSHKey(w http.ResponseWriter, r *http.Request, id str
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (f *fakeServer) handleCommands(w http.ResponseWriter, r *http.Request, id string) {
+func (f *fakeServer) handleUploadURL(w http.ResponseWriter, r *http.Request, id string) {
 	var body struct {
-		Command  string `json:"command"`
-		Stdin    string `json:"stdin"`
-		Stream   bool   `json:"stream"`
-		Detached bool   `json:"detached"`
+		Path string `json:"path"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.sandboxes[id]; !ok {
+		writeErr(w, http.StatusNotFound, "not_found", "missing sandbox")
+		return
+	}
+	f.uploadPaths = append(f.uploadPaths, body.Path)
+	tok := fmt.Sprintf("up_%d", len(f.uploads)+1)
+	localPath := filepath.Join(f.uploadDir, tok+"-"+filepath.Base(body.Path))
+	f.uploads[tok] = localPath
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"type":   "file.upload_url",
+		"url":    f.server.URL + "/uploads/" + tok,
+		"method": "PUT",
+		"path":   localPath,
+	})
+}
+
+func (f *fakeServer) handleUploadPut(w http.ResponseWriter, r *http.Request, tok string) {
+	f.mu.Lock()
+	f.uploadAuthHeaders = append(f.uploadAuthHeaders, r.Header.Get("Authorization"))
+	localPath, ok := f.uploads[tok]
+	f.mu.Unlock()
+	if !ok {
+		writeErr(w, http.StatusNotFound, "not_found", "missing upload token")
+		return
+	}
+	file, err := os.Create(localPath)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "write_failed", err.Error())
+		return
+	}
+	n, copyErr := io.Copy(file, r.Body)
+	closeErr := file.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		writeErr(w, http.StatusInternalServerError, "write_failed", err.Error())
+		return
+	}
+	f.mu.Lock()
+	f.uploadBytes = append(f.uploadBytes, int(n))
+	f.mu.Unlock()
+	w.WriteHeader(http.StatusOK)
+}
+
+func (f *fakeServer) handleDeleteFile(w http.ResponseWriter, r *http.Request, id string) {
+	f.mu.Lock()
+	_, ok := f.sandboxes[id]
+	f.mu.Unlock()
+	if !ok {
+		writeErr(w, http.StatusNotFound, "not_found", "missing sandbox")
+		return
+	}
+	path := r.URL.Query().Get("path")
+	_ = os.Remove(path)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "type": "file.deleted", "success": true, "path": path})
+}
+
+func (f *fakeServer) handleCommands(w http.ResponseWriter, r *http.Request, id string) {
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_body", err.Error())
+		return
+	}
+	var rawMap map[string]any
+	if err := json.Unmarshal(rawBody, &rawMap); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
+		return
+	}
+	var body struct {
+		Command  string `json:"command"`
+		Stdin    string `json:"stdin"`
+		Stream   bool   `json:"stream"`
+		Detached bool   `json:"detached"`
+	}
+	if err := json.Unmarshal(rawBody, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
+		return
+	}
+	f.mu.Lock()
+	f.commandReqs = append(f.commandReqs, rawMap)
 	if _, ok := f.sandboxes[id]; !ok {
 		f.mu.Unlock()
 		writeErr(w, http.StatusNotFound, "not_found", "missing sandbox")
@@ -620,7 +720,7 @@ func (f *fakeServer) handleCommands(w http.ResponseWriter, r *http.Request, id s
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
-	err := cmd.Run()
+	err = cmd.Run()
 	exitCode := 0
 	if err != nil {
 		var exitErr *exec.ExitError
@@ -653,6 +753,7 @@ func (f *fakeServer) handleAttachStream(w http.ResponseWriter, r *http.Request, 
 	stdoutOff, _ := strconv.Atoi(r.URL.Query().Get("stdoutOffset"))
 	stderrOff, _ := strconv.Atoi(r.URL.Query().Get("stderrOffset"))
 	f.mu.Lock()
+	script := f.attachScript
 	procs, ok := f.detached[id]
 	var proc *fakeDetached
 	if ok {
@@ -667,7 +768,14 @@ func (f *fakeServer) handleAttachStream(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusNotFound, "not_found", "missing process")
 		return
 	}
-	<-proc.done
+	if script != nil && script(w, r, id, pid, stdoutOff, stderrOff) {
+		return
+	}
+	select {
+	case <-proc.done:
+	case <-r.Context().Done():
+		return
+	}
 	proc.mu.Lock()
 	outBytes := proc.stdout.Bytes()
 	errBytes := proc.stderr.Bytes()
@@ -705,6 +813,9 @@ func (f *fakeServer) handleKillCommand(w http.ResponseWriter, id, rawPID string)
 	var proc *fakeDetached
 	if procs, ok := f.detached[id]; ok {
 		proc = procs[pid]
+	}
+	if proc != nil {
+		f.killedPIDs = append(f.killedPIDs, pid)
 	}
 	f.mu.Unlock()
 	if proc == nil {
@@ -1114,5 +1225,335 @@ func TestTokenFromEnv(t *testing.T) {
 	t.Setenv("BOAT_API_KEY", f.token)
 	if err := p.Check(t.Context()); err != nil {
 		t.Fatalf("Check with BOAT_API_KEY = %v", err)
+	}
+}
+
+func (f *fakeServer) detachedProc(id string, pid int) *fakeDetached {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.detached[id][pid]
+}
+
+type notifyWriter struct {
+	mu      sync.Mutex
+	buf     *bytes.Buffer
+	onWrite func(all string)
+}
+
+func (n *notifyWriter) Write(p []byte) (int, error) {
+	n.mu.Lock()
+	written, err := n.buf.Write(p)
+	all := n.buf.String()
+	n.mu.Unlock()
+	if n.onWrite != nil {
+		n.onWrite(all)
+	}
+	return written, err
+}
+
+func TestExecOutlives30sOfFakeTimeAndKillsOnCancel(t *testing.T) {
+	f := newFakeServer(t)
+	p, _ := f.provider(t)
+	machine, err := p.Create(t.Context(), providers.Spec{Name: "alpha", Image: "cc-remote-lean-0123456789abcdef", Size: "large"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f.mu.Lock()
+	start := f.now
+	var attachCalls int
+	f.attachScript = func(w http.ResponseWriter, r *http.Request, id string, pid, _, _ int) bool {
+		f.mu.Lock()
+		attachCalls++
+		call := attachCalls
+		f.mu.Unlock()
+		if call != 1 {
+			return false
+		}
+		proc := f.detachedProc(id, pid)
+		select {
+		case <-proc.done:
+		case <-r.Context().Done():
+			return true
+		}
+		proc.mu.Lock()
+		outBytes := append([]byte(nil), proc.stdout.Bytes()...)
+		proc.mu.Unlock()
+		half := len(outBytes) / 2
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusOK)
+		enc := json.NewEncoder(w)
+		_ = enc.Encode(map[string]any{"type": "attached", "processId": pid})
+		f.mu.Lock()
+		f.now = f.now.Add(20 * time.Second)
+		f.mu.Unlock()
+		_ = enc.Encode(map[string]any{"type": "heartbeat"})
+		_ = enc.Encode(map[string]any{"type": "stdout", "data": string(outBytes[:half]), "nextOffset": half})
+		f.mu.Lock()
+		f.now = f.now.Add(20 * time.Second)
+		f.mu.Unlock()
+		_ = enc.Encode(map[string]any{"type": "reconnect", "stdoutOffset": half, "stderrOffset": 0})
+		return true
+	}
+	f.mu.Unlock()
+
+	res, err := p.Exec(t.Context(), machine.ID, []string{"sh", "-c", "printf 'hello world'; printf 'warn' >&2; exit 4"}, nil)
+	if err != nil {
+		t.Fatalf("Exec = %v", err)
+	}
+	if string(res.Stdout) != "hello world" || string(res.Stderr) != "warn" || res.ExitCode != 4 {
+		t.Fatalf("Exec = %q, %q, exit %d; want hello world, warn, exit 4", res.Stdout, res.Stderr, res.ExitCode)
+	}
+	f.mu.Lock()
+	elapsed := f.now.Sub(start)
+	calls := attachCalls
+	firstReq := maps.Clone(f.commandReqs[0])
+	f.mu.Unlock()
+	if calls != 2 {
+		t.Errorf("attachCalls = %d, want 2", calls)
+	}
+	if elapsed < 40*time.Second {
+		t.Errorf("elapsed fake time = %s, want >= 40s", elapsed)
+	}
+	if detached, _ := firstReq["detached"].(bool); !detached {
+		t.Errorf("POST /commands detached = %v, want true", firstReq["detached"])
+	}
+	if _, hasStream := firstReq["stream"]; hasStream {
+		t.Errorf("POST /commands unexpectedly set stream: %v", firstReq)
+	}
+
+	attachedCh := make(chan struct{})
+	var attachedOnce sync.Once
+	f.mu.Lock()
+	f.attachScript = func(w http.ResponseWriter, r *http.Request, _ string, pid, _, _ int) bool {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{"type": "attached", "processId": pid})
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		attachedOnce.Do(func() { close(attachedCh) })
+		<-r.Context().Done()
+		return true
+	}
+	f.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, execErr := p.Exec(ctx, machine.ID, []string{"sleep", "60"}, nil)
+		done <- execErr
+	}()
+	<-attachedCh
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Exec after cancel = %v, want context.Canceled", err)
+	}
+	f.mu.Lock()
+	killed := slices.Clone(f.killedPIDs)
+	f.mu.Unlock()
+	if len(killed) != 1 {
+		t.Errorf("killedPIDs = %v, want 1 killed process", killed)
+	}
+}
+
+func TestLargeStdinUploadsViaUploadURLAndCleansUp(t *testing.T) {
+	f := newFakeServer(t)
+	p, _ := f.provider(t)
+	machine, err := p.Create(t.Context(), providers.Spec{Name: "alpha", Image: "cc-remote-lean-0123456789abcdef", Size: "large"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	payload := make([]byte, 5*1024*1024+123)
+	for i := range payload {
+		payload[i] = byte((i*31 + 7) & 0xff)
+	}
+	res, err := p.Exec(t.Context(), machine.ID, []string{"cat"}, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("Exec(5MB+ stdin) = %v", err)
+	}
+	if res.ExitCode != 0 || !bytes.Equal(res.Stdout, payload) {
+		t.Fatalf("Exec(5MB+ stdin) exit=%d len(stdout)=%d, want exit=0 len=%d", res.ExitCode, len(res.Stdout), len(payload))
+	}
+
+	f.mu.Lock()
+	paths := slices.Clone(f.uploadPaths)
+	sizes := slices.Clone(f.uploadBytes)
+	auths := slices.Clone(f.uploadAuthHeaders)
+	firstReq := maps.Clone(f.commandReqs[0])
+	f.mu.Unlock()
+	if len(paths) != 1 || !strings.HasPrefix(paths[0], "/tmp/cc-remote-stdin-") {
+		t.Errorf("uploadPaths = %v, want one /tmp/cc-remote-stdin-* path", paths)
+	}
+	if len(sizes) != 1 || sizes[0] != len(payload) {
+		t.Errorf("uploadBytes = %v, want [%d]", sizes, len(payload))
+	}
+	if len(auths) != 1 || auths[0] != "" {
+		t.Errorf("upload Authorization headers = %q, want empty", auths)
+	}
+	if _, hasStdin := firstReq["stdin"]; hasStdin {
+		t.Errorf("POST /commands still sent stdin field: %v", firstReq)
+	}
+	entries, err := os.ReadDir(f.uploadDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("leftover uploaded stdin files = %d, want 0", len(entries))
+	}
+
+	var streamed bytes.Buffer
+	res, err = p.Stream(t.Context(), machine.ID, []string{"sh", "-c", "cat; printf 's-err' >&2; exit 2"}, strings.NewReader("streamed stdin\n"), &streamed)
+	if err != nil {
+		t.Fatalf("Stream(stdin) = %v", err)
+	}
+	if res.ExitCode != 2 || streamed.String() != "streamed stdin\n" || string(res.Stderr) != "s-err" {
+		t.Errorf("Stream(stdin) = out %q, err %q, exit %d", streamed.String(), res.Stderr, res.ExitCode)
+	}
+	entries, err = os.ReadDir(f.uploadDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("leftover uploaded stdin files after Stream = %d, want 0", len(entries))
+	}
+}
+
+func TestAttachSurvivesMidFrameEOFAndConnectionResetWithoutGapsOrDuplicates(t *testing.T) {
+	f := newFakeServer(t)
+	p, _ := f.provider(t)
+	machine, err := p.Create(t.Context(), providers.Spec{Name: "alpha", Image: "cc-remote-lean-0123456789abcdef", Size: "large"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := p.Detach(t.Context(), machine.ID, []string{"sh", "-c", "printf 'ABCDEFGHIJ'; printf 'XYZ' >&2; exit 5"}, nil)
+	if err != nil {
+		t.Fatalf("Detach = %v", err)
+	}
+
+	var combined bytes.Buffer
+	sawDEF := make(chan struct{})
+	var sawDEFOnce sync.Once
+	out := &notifyWriter{
+		buf: &combined,
+		onWrite: func(all string) {
+			if strings.Contains(all, "DEF") {
+				sawDEFOnce.Do(func() { close(sawDEF) })
+			}
+		},
+	}
+
+	var scriptMu sync.Mutex
+	attempts := 0
+	var seenOffsets [][2]int
+
+	f.mu.Lock()
+	f.attachScript = func(w http.ResponseWriter, r *http.Request, _ string, pid, stdoutOff, stderrOff int) bool {
+		scriptMu.Lock()
+		attempts++
+		n := attempts
+		seenOffsets = append(seenOffsets, [2]int{stdoutOff, stderrOff})
+		scriptMu.Unlock()
+
+		switch {
+		case n == 1:
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.WriteHeader(http.StatusOK)
+			enc := json.NewEncoder(w)
+			_ = enc.Encode(map[string]any{"type": "attached", "processId": pid})
+			_ = enc.Encode(map[string]any{"type": "stdout", "data": "ABC", "nextOffset": 3})
+			_, _ = io.WriteString(w, `{"type":"stdout","data":"DEF`)
+			return true
+		case n == 2:
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				writeErr(w, http.StatusInternalServerError, "no_hijack", "hijack unsupported")
+				return true
+			}
+			conn, rw, hijackErr := hj.Hijack()
+			if hijackErr != nil {
+				return true
+			}
+			chunk := "{\"type\":\"attached\"}\n{\"type\":\"stdout\",\"data\":\"DEF\",\"nextOffset\":6}\n{\"type\":\"stdout\",\"data\":\"GH"
+			_, _ = fmt.Fprintf(rw, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", len(chunk), chunk)
+			_ = rw.Flush()
+			select {
+			case <-sawDEF:
+			case <-r.Context().Done():
+			}
+			if tcp, ok := conn.(*net.TCPConn); ok {
+				_ = tcp.SetLinger(0)
+			}
+			_ = conn.Close()
+			return true
+		case n == 3:
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				writeErr(w, http.StatusInternalServerError, "no_hijack", "hijack unsupported")
+				return true
+			}
+			conn, _, hijackErr := hj.Hijack()
+			if hijackErr != nil {
+				return true
+			}
+			if tcp, ok := conn.(*net.TCPConn); ok {
+				_ = tcp.SetLinger(0)
+			}
+			_ = conn.Close()
+			return true
+		case n >= 4 && n <= 9:
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"type": "attached", "processId": pid})
+			return true
+		case n == 10:
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.WriteHeader(http.StatusOK)
+			enc := json.NewEncoder(w)
+			_ = enc.Encode(map[string]any{"type": "attached", "processId": pid})
+			_ = enc.Encode(map[string]any{"type": "stdout", "data": "GHIJ", "nextOffset": 10})
+			_ = enc.Encode(map[string]any{"type": "stderr", "data": "XY", "nextOffset": 2})
+			_, _ = io.WriteString(w, `{"type":"stderr","data":"Z`)
+			return true
+		default:
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.WriteHeader(http.StatusOK)
+			enc := json.NewEncoder(w)
+			_ = enc.Encode(map[string]any{"type": "attached", "processId": pid})
+			_ = enc.Encode(map[string]any{"type": "stderr", "data": "Z", "nextOffset": 3})
+			_ = enc.Encode(map[string]any{"type": "exit", "status": "exited", "exitCode": 5, "stdoutOffset": 10, "stderrOffset": 3})
+			return true
+		}
+	}
+	f.mu.Unlock()
+
+	code, err := p.Attach(t.Context(), machine.ID, pid, 0, out)
+	if err != nil {
+		t.Fatalf("Attach = %v", err)
+	}
+	if code != 5 || combined.String() != "ABCDEFGHIJXYZ" {
+		t.Fatalf("Attach = code %d, out %q; want 5, ABCDEFGHIJXYZ", code, combined.String())
+	}
+	scriptMu.Lock()
+	gotAttempts := attempts
+	gotOffsets := slices.Clone(seenOffsets)
+	scriptMu.Unlock()
+	wantOffsets := [][2]int{
+		{0, 0},
+		{3, 0},
+		{6, 0},
+		{6, 0},
+		{6, 0},
+		{6, 0},
+		{6, 0},
+		{6, 0},
+		{6, 0},
+		{6, 0},
+		{10, 2},
+	}
+	if gotAttempts != len(wantOffsets) || !reflect.DeepEqual(gotOffsets, wantOffsets) {
+		t.Errorf("attach attempts = %d, offsets = %v; want %v", gotAttempts, gotOffsets, wantOffsets)
 	}
 }

@@ -12,6 +12,8 @@ import (
 	"net/url"
 )
 
+const maxEmptyReconnects = 5
+
 type PromptRequest struct {
 	Prompt          string `json:"prompt"`
 	Provider        string `json:"provider,omitempty"`

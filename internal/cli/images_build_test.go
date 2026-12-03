@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -149,8 +149,13 @@ system:
 		var savedName string
 		var destroyed bool
 		var createFrom string
+		uploads := map[string]string{}
+		uploaded := map[string][]byte{}
+		exitCodes := map[int]int{}
+		nextPID := 0
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
 			case r.Method == http.MethodPost && r.URL.Path == "/sandboxes":
@@ -169,22 +174,65 @@ system:
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"sandbox": map[string]any{"id": "sb_build", "name": "build", "state": "ready", "hydrated": true},
 				})
-			case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sb_build/commands":
+			case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sb_build/files/upload-url":
 				var body struct {
-					Command string `json:"command"`
-					Stdin   string `json:"stdin"`
+					Path string `json:"path"`
 				}
 				_ = json.NewDecoder(r.Body).Decode(&body)
-				rawIn, _ := base64.StdEncoding.DecodeString(body.Stdin)
+				mu.Lock()
+				tok := fmt.Sprintf("u%d", len(uploads)+1)
+				uploads[tok] = body.Path
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":     true,
+					"type":   "file.upload_url",
+					"url":    srv.URL + "/uploads/" + tok,
+					"method": "PUT",
+					"path":   body.Path,
+				})
+			case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/uploads/"):
+				tok := strings.TrimPrefix(r.URL.Path, "/uploads/")
+				raw, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				if path, ok := uploads[tok]; ok {
+					uploaded[path] = raw
+				}
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sb_build/commands":
+				var body struct {
+					Command  string `json:"command"`
+					Detached bool   `json:"detached"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if !body.Detached {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
 				mu.Lock()
 				cmds = append(cmds, body.Command)
-				mu.Unlock()
 				exitCode := 0
-				if failScrub && strings.Contains(string(rawIn), "/var/lib/tailscale") {
-					exitCode = 1
+				if failScrub {
+					for path, raw := range uploaded {
+						if strings.Contains(body.Command, path) && strings.Contains(string(raw), "/var/lib/tailscale") {
+							exitCode = 1
+							break
+						}
+					}
 				}
+				nextPID++
+				pid := nextPID
+				exitCodes[pid] = exitCode
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "processId": pid})
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/sandboxes/sb_build/commands/") && strings.HasSuffix(r.URL.Path, "/stream"):
+				rawPID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/sandboxes/sb_build/commands/"), "/stream")
+				pid, _ := strconv.Atoi(rawPID)
+				mu.Lock()
+				exitCode := exitCodes[pid]
+				mu.Unlock()
 				w.Header().Set("Content-Type", "application/x-ndjson")
-				_, _ = fmt.Fprintf(w, "{\"type\":\"started\",\"processId\":1}\n{\"type\":\"exit\",\"exitCode\":%d}\n", exitCode)
+				_, _ = fmt.Fprintf(w, "{\"type\":\"attached\",\"processId\":%d}\n{\"type\":\"exit\",\"status\":\"exited\",\"exitCode\":%d}\n", pid, exitCode)
 			case r.Method == http.MethodPost && r.URL.Path == "/saved-snapshots":
 				var body struct {
 					SandboxID string `json:"sandboxId"`

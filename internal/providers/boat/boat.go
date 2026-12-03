@@ -90,6 +90,18 @@ func (e *StatusError) Error() string {
 	}
 }
 
+type transportError struct {
+	method string
+	path   string
+	err    error
+}
+
+func (e *transportError) Error() string {
+	return fmt.Sprintf("boat api %s %s: %v", e.method, e.path, e.err)
+}
+
+func (e *transportError) Unwrap() error { return e.err }
+
 type sandboxRecord struct {
 	ID           string            `json:"id"`
 	Name         string            `json:"name"`
@@ -583,7 +595,7 @@ func (p *Provider) doStream(ctx context.Context, method, path string, headers ma
 		}
 		resp, err := p.Client.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("boat api %s %s: %w", method, path, err)
+			return nil, &transportError{method: method, path: path, err: err}
 		}
 		if resp.StatusCode == http.StatusTooManyRequests && attempt < maxRateRetries {
 			wait := p.retryAfter(resp.Header.Get("Retry-After"))
