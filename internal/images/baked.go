@@ -6,12 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"strings"
+
+	assets "github.com/yasyf/cc-remote/images"
 )
 
 const (
-	ManifestPath = "/opt/cc-remote/baked.json"
-	bakedSchema  = 1
-	readBaked    = "cat " + ManifestPath + " 2> /dev/null || true"
+	ManifestPath    = "/opt/cc-remote/baked.json"
+	bakedSchema     = 1
+	snapshotHashLen = 16
+	readBaked       = "cat " + ManifestPath + " 2> /dev/null || true"
 )
 
 type Baked struct {
@@ -103,4 +108,40 @@ func Adopt(want, baked []byte) error {
 		return fmt.Errorf("its baked manifest at %s does not decode: %w", ManifestPath, err)
 	}
 	return fmt.Errorf("it was baked as %s, not %s", have, need)
+}
+
+func SnapshotName(profile, toolsFingerprint string) string {
+	return "cc-remote-" + profile + "-" + toolsFingerprint[:snapshotHashLen]
+}
+
+func CheckSnapshot(snapshot, profile, toolsFingerprint string) error {
+	want := SnapshotName(profile, toolsFingerprint)
+	if snapshot == want {
+		return nil
+	}
+	return fmt.Errorf("profile %s expects snapshot %q for the current inventory (tools %.12s), not %q; build it with cc-remote images build --provider boat --profile %s and point the profile at the snapshot it prints", profile, want, toolsFingerprint, snapshot, profile)
+}
+
+func (inv Inventory) PinnedSystemBinary(name string) string {
+	for _, a := range inv.System {
+		if a.Name != name {
+			continue
+		}
+		if rel, ok := a.Bins[name]; ok {
+			if strings.HasPrefix(rel, "/") {
+				return rel
+			}
+			return "/opt/cc-remote/tools/" + a.dir() + "/" + rel
+		}
+		return "/opt/cc-remote/tools/" + a.dir() + "/" + name
+	}
+	return ""
+}
+
+func StartScript() ([]byte, error) {
+	return fs.ReadFile(assets.FS, "start.sh")
+}
+
+func FinalizeScript() ([]byte, error) {
+	return fs.ReadFile(assets.FS, "namespace/finalize.sh")
 }

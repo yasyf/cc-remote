@@ -34,6 +34,7 @@ func NewRootCmd() *cobra.Command {
 		newPayloadCmd(),
 		newJobsCmd(),
 		newStepCmd(),
+		newPromptCmd(),
 		newPoolCmd(),
 		newOrcaCmd(runner),
 	)

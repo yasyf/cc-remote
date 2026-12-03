@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -23,18 +25,31 @@ import (
 )
 
 const (
-	stepStop    = 30 * time.Second
-	stepTrailer = remote.Prefix + " step"
-	stepMemory  = "/dev/shm/" + remote.Prefix
-	stepHold    = `awake -X PUT -d '{"expire":"1h"}'`
-	stepRelease = "awake -X DELETE"
+	stepStop          = 30 * time.Second
+	defaultStepExtend = 8 * time.Hour
+	stepTrailer       = remote.Prefix + " step"
+	stepMemory        = "/dev/shm/" + remote.Prefix
+	stepHold          = `awake -X PUT -d '{"expire":"1h"}'`
+	stepRelease       = "awake -X DELETE"
 )
+
+const stepDetachScript = `set -eu
+step=$1 dir="` + remote.StateDir + `/steps/$1" memory="` + stepMemory + `/steps/$1"
+mkdir -p "${dir%/*}"
+mkdir -m 700 "$dir"
+(umask 077 && mkdir -p "${memory%/*}" && cat > "$memory.part" && mv "$memory.part" "$memory")
+export -p > "$dir/env"
+printf '%s\n' "$2" > "$dir/run"
+chmod 700 "$dir/run"
+exec "$dir/run"
+`
 
 var (
 	stepRedial = 5 * time.Second
 	stepID     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 	stepAwake  = map[providers.Supervisor]string{
 		providers.SupervisorSpriteEnv: `awake() { curl -fsS -m 5 --unix-socket /.sprite/api.sock -H 'Host: sprite' -H 'Content-Type: application/json' "http://sprite/v1/tasks/cc-remote-step-$step" "$@" > /dev/null; }`,
+		providers.SupervisorSystemd:   "",
 	}
 	stepRenew = "1800"
 	stepRetry = "30"
@@ -63,7 +78,7 @@ read to its end first and held in the machine's memory, never on its disk, until
 			if !stepID.MatchString(id) {
 				return fmt.Errorf("--id %q must be 1 to 63 lowercase letters, digits and dashes, starting with a letter or digit", id)
 			}
-			provider, err := flags.machines()
+			provider, records, err := flags.machines()
 			if err != nil {
 				return err
 			}
@@ -73,7 +88,7 @@ read to its end first and held in the machine's memory, never on its disk, until
 					return err
 				}
 			}
-			return runStep(cmd.Context(), provider, args[0], id, 0, args[1:], stdin, cmd.OutOrStdout(), cmd.ErrOrStderr())
+			return runStepWithRecords(cmd.Context(), provider, records, args[0], id, 0, args[1:], stdin, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
 	cmd.Flags().BoolVar(&forwardStdin, "stdin", false, "forward this stdin to the command, read to its end first")
@@ -98,11 +113,11 @@ func newStepAttachCmd() *cobra.Command {
 			if offset < 0 {
 				return fmt.Errorf("--offset %d must be 0 or more", offset)
 			}
-			provider, err := flags.machines()
+			provider, records, err := flags.machines()
 			if err != nil {
 				return err
 			}
-			return runStep(cmd.Context(), provider, args[0], args[1], offset, nil, nil, cmd.OutOrStdout(), cmd.ErrOrStderr())
+			return runStepWithRecords(cmd.Context(), provider, records, args[0], args[1], offset, nil, nil, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
 	cmd.Flags().IntVar(&offset, "offset", 0, "output bytes already read, which attach skips")
@@ -110,17 +125,29 @@ func newStepAttachCmd() *cobra.Command {
 	return cmd
 }
 
-func (f *selection) machines() (providers.Provider, error) {
+func (f *selection) machines() (providers.Provider, providers.Records, error) {
 	cfg, err := f.load()
 	if err != nil {
-		return nil, err
+		return nil, providers.Records{}, err
 	}
-	return openProvider(cfg, f.provider)
+	provider, err := openProvider(cfg, f.provider)
+	if err != nil {
+		return nil, providers.Records{}, err
+	}
+	kind := cmp.Or(f.provider, cfg.Provider)
+	return provider, providers.Records{Dir: filepath.Join(string(cfg.State()), kind, "machines")}, nil
 }
 
 func runStep(ctx context.Context, provider providers.Provider, machine, id string, offset int, argv []string, stdin []byte, out, notes io.Writer) error {
+	return runStepWithRecords(ctx, provider, providers.Records{}, machine, id, offset, argv, stdin, out, notes)
+}
+
+func runStepWithRecords(ctx context.Context, provider providers.Provider, records providers.Records, machine, id string, offset int, argv []string, stdin []byte, out, notes io.Writer) error {
 	if _, err := fmt.Fprintf(notes, "%s: step %s on %s\n", remote.Prefix, id, machine); err != nil {
 		return err
+	}
+	if detacher, ok := provider.(providers.Detacher); ok {
+		return runDetachedStep(ctx, provider, detacher, records, machine, id, offset, argv, stdin, out)
 	}
 	supervisor := provider.Traits().Supervisor
 	launch, finish := stepSupervisor(supervisor)
@@ -134,7 +161,7 @@ func runStep(ctx context.Context, provider providers.Provider, machine, id strin
 		result, err := stream(ctx, provider, machine, []string{"sh", "-c", script, "step", id, strconv.Itoa(streamed), run}, bytes.NewReader(stdin), io.MultiWriter(out, &got))
 		streamed += int(got)
 		if ctx.Err() != nil {
-			return errors.Join(ctx.Err(), stopStep(ctx, provider, machine, id))
+			return errors.Join(ctx.Err(), stopStep(ctx, provider, records, machine, id))
 		}
 		if err != nil {
 			return err
@@ -153,10 +180,49 @@ func runStep(ctx context.Context, provider providers.Provider, machine, id strin
 		slog.Warn("step connection dropped, reconnecting", "step", id, "machine", machine, "streamed", streamed, "exit", result.ExitCode, "stderr", string(bytes.TrimSpace(result.Stderr)))
 		select {
 		case <-ctx.Done():
-			return errors.Join(ctx.Err(), stopStep(ctx, provider, machine, id))
+			return errors.Join(ctx.Err(), stopStep(ctx, provider, records, machine, id))
 		case <-time.After(stepRedial):
 		}
 	}
+}
+
+func runDetachedStep(ctx context.Context, provider providers.Provider, detacher providers.Detacher, records providers.Records, machine, id string, offset int, argv []string, stdin []byte, out io.Writer) error {
+	pid, found, err := records.Step(machine, id)
+	if err != nil {
+		return err
+	}
+	if !found {
+		if argv == nil {
+			return fmt.Errorf("step %s on %s: %s: no step %s started on this machine", id, machine, remote.Prefix, id)
+		}
+		if extender, ok := provider.(providers.Extender); ok {
+			ttl := defaultStepExtend
+			if sized, ok := provider.(interface{ TTL() time.Duration }); ok && sized.TTL() > 0 {
+				ttl = sized.TTL()
+			}
+			if _, err := extender.Extend(ctx, machine, ttl); err != nil {
+				return err
+			}
+		}
+		pid, err = detacher.Detach(ctx, machine, []string{"sh", "-c", stepDetachScript, "step", id, stepDetachRun(argv)}, bytes.NewReader(stdin))
+		if err != nil {
+			return err
+		}
+		if err := records.SaveStep(machine, id, pid); err != nil {
+			return err
+		}
+	}
+	code, err := detacher.Attach(ctx, machine, pid, offset, out)
+	if ctx.Err() != nil {
+		return errors.Join(ctx.Err(), stopStep(ctx, provider, records, machine, id))
+	}
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return &CommandExit{code}
+	}
+	return nil
 }
 
 func stream(ctx context.Context, provider providers.Provider, machine string, cmd []string, stdin io.Reader, out io.Writer) (providers.Result, error) {
@@ -194,9 +260,19 @@ func stepEnd(stderr []byte) (size, code int, ended, failed bool) {
 	return 0, 0, false, false
 }
 
-func stopStep(ctx context.Context, provider providers.Provider, machine, id string) error {
+func stopStep(ctx context.Context, provider providers.Provider, records providers.Records, machine, id string) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stepStop)
 	defer cancel()
+	if detacher, ok := provider.(providers.Detacher); ok {
+		pid, found, err := records.Step(machine, id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		return detacher.Kill(ctx, machine, pid)
+	}
 	script := `step=$1 dir="` + remote.StateDir + `/steps/$1"; test -e "$dir/exit" || kill -s TERM -- "-$(cat "$dir/pid")"`
 	if awake := stepAwake[provider.Traits().Supervisor]; awake != "" {
 		script = awake + "\n" + script + "\n" + stepRelease
@@ -212,6 +288,9 @@ func stepSupervisor(supervisor providers.Supervisor) (launch, finish string) {
 			`exec sprite-env services delete "cc-remote-step-${dir##*/}" > /dev/null 9>&-`
 	case providers.SupervisorSetsid:
 		return `nohup setsid "$dir/run" > /dev/null 2>&1 < /dev/null &`, ""
+	case providers.SupervisorSystemd:
+		return `mkdir -p "$HOME/.config/systemd/user" && printf '[Unit]\nDescription=cc-remote step %s\n[Service]\nType=simple\nWorkingDirectory=%s\nExecStart=%s/run\n[Install]\nWantedBy=default.target\n' "$1" "$PWD" "$dir" > "$HOME/.config/systemd/user/cc-remote-step-$1.service" && systemctl --user daemon-reload && systemctl --user enable --now "cc-remote-step-$1.service" >&2`,
+			`systemctl --user disable "cc-remote-step-${dir##*/}.service" > /dev/null 2>&1 9>&-; rm -f "$HOME/.config/systemd/user/cc-remote-step-${dir##*/}.service"; systemctl --user daemon-reload > /dev/null 2>&1 9>&-`
 	}
 	panic("unknown step supervisor " + string(supervisor))
 }
@@ -286,4 +365,24 @@ func stepRun(argv []string, awake, finish string) string {
 		lines = append(lines, `  kill "$renew"`, "  "+stepRelease, "  trap - EXIT HUP INT TERM")
 	}
 	return strings.Join(append(lines, "fi", finish), "\n")
+}
+
+func stepDetachRun(argv []string) string {
+	return strings.Join([]string{
+		"#!/bin/sh",
+		`dir=${0%/*}`,
+		`step=${dir##*/}`,
+		`memory="` + stepMemory + `/steps/$step"`,
+		`exec 9> "$dir/lock"`,
+		"flock 9",
+		`if ! test -e "$dir/pid"; then`,
+		`  echo $$ > "$dir/pid"`,
+		`  exec 8< "$memory"`,
+		`  rm -f "$memory"`,
+		`  code=0`,
+		`  (. "$dir/env" && { test ! -r ` + orca.KeysFile + ` || . ` + orca.KeysFile + `; } && exec ` + remote.QuoteAll(argv) + `) <&8 2>&1 8<&- 9>&- || code=$?`,
+		`  echo "$code" > "$dir/exit"`,
+		`  exit "$code"`,
+		"fi",
+	}, "\n")
 }

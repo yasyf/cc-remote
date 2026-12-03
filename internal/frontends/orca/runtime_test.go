@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yasyf/cc-remote/internal/frontends/orca"
+	"github.com/yasyf/cc-remote/internal/providers"
 )
 
 const pairingURL = "orca://pair?code=private-pairing-data"
@@ -400,6 +401,7 @@ func TestRuntimeEnsureScript(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			runtime.Supervised = tt.supervised
+			runtime.Supervisor = ""
 			script := runtime.EnsureScript()
 			for _, line := range append(tt.want,
 				`test -x "$HOME/"tools/orca/squashfs-root/AppRun || {`,
@@ -419,6 +421,38 @@ func TestRuntimeEnsureScript(t *testing.T) {
 			}
 		})
 	}
+	t.Run("systemd", func(t *testing.T) {
+		r := runtime
+		r.Supervised = true
+		r.Supervisor = providers.SupervisorSystemd
+		script := r.EnsureScript()
+		for _, want := range []string{
+			"$HOME/.config/systemd/user/cc-remote-orca.service",
+			"ExecStart=$HOME/.cc-remote/orca/serve.sh",
+			"systemctl --user daemon-reload",
+			"systemctl --user enable --now cc-remote-orca.service",
+		} {
+			if !strings.Contains(script, want) {
+				t.Errorf("systemd script lacks %q:\n%s", want, script)
+			}
+		}
+		for _, forbid := range []string{"sprite-env", "nohup setsid"} {
+			if strings.Contains(script, forbid) {
+				t.Errorf("systemd script has %q:\n%s", forbid, script)
+			}
+		}
+		if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
+			t.Errorf("sh -n: %v: %s", err, out)
+		}
+		r.Restart = true
+		restarted := r.EnsureScript()
+		if !strings.Contains(restarted, "systemctl --user restart cc-remote-orca.service") {
+			t.Errorf("systemd restart script lacks restart:\n%s", restarted)
+		}
+		if out, err := exec.Command("sh", "-n", "-c", restarted).CombinedOutput(); err != nil {
+			t.Errorf("sh -n restart: %v: %s", err, out)
+		}
+	})
 }
 
 func TestRuntimeEnsureScriptCountsAnExistingServiceAsCreated(t *testing.T) {

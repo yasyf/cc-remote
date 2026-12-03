@@ -21,6 +21,7 @@ func TestTheExampleConfigOpensEveryShippedProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	for kind, want := range map[string]providers.Traits{
+		"boat":      {TailnetMode: providers.TailnetKernel, Supervisor: providers.SupervisorSystemd, Platform: "linux/amd64", GoBuildJobs: 6, CargoBuildJobs: 4, GoMemoryLimit: 4 << 30, BuildCacheFloor: 3 << 30, MemoryMax: 15 << 30, MemoryHigh: 14 << 30},
 		"sprites":   {TailnetMode: providers.TailnetKernel, Supervisor: providers.SupervisorSpriteEnv, GoBuildJobs: 3, CargoBuildJobs: 2, GoMemoryLimit: 3 << 29, BuildCacheFloor: 3 << 30, MemoryMax: 8 << 30, MemoryHigh: 15 << 29, LocalDisk: "/tmp", LocalDiskReserve: 13 << 29, LocalDiskSkip: []string{".local/share/claude", ".codex/packages/standalone", ".local/share/cursor-agent", ".local/bin/agent", ".local/bin/cursor-agent", ".local/bin/copilot", ".local/bin/agy", ".local/bin/muse", ".local/bin/muse-bin-*", ".grok", ".local/bin/grok", ".pi", ".local/bin/pi"}},
 		"namespace": {TailnetMode: providers.TailnetUserspace, Supervisor: providers.SupervisorSetsid, Platform: "linux/amd64"},
 	} {
@@ -32,7 +33,7 @@ func TestTheExampleConfigOpensEveryShippedProvider(t *testing.T) {
 			t.Errorf("%s traits = %+v", kind, provider.Traits())
 		}
 		profile := cfg.Profiles[cfg.Profile].Machine[kind]
-		if err := provider.ValidateSpec(providers.Spec{Name: "workspace", Profile: cfg.Profile, Image: profile.Image, Size: profile.Size}); err != nil && kind == "sprites" {
+		if err := provider.ValidateSpec(providers.Spec{Name: "workspace", Profile: cfg.Profile, Image: profile.Image, Size: profile.Size}); err != nil && kind != "namespace" {
 			t.Errorf("%s spec: %v", kind, err)
 		}
 	}

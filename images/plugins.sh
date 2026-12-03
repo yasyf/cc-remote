@@ -11,7 +11,7 @@ marketplace_dir="$share_dir/marketplaces"
 bin_dir="$HOME/.local/bin"
 system_tool_dir=/opt/cc-remote/tools
 system_bin_dir=/usr/local/bin
-root_cache_dir=/var/tmp/cc-remote
+root_cache_dir=/var/lib/cc-remote/cache
 {{- with .Closure}}
 closure_root=/opt/cc-remote/closure
 {{- end}}
@@ -668,6 +668,7 @@ go_caches() {
     return
   fi
   if command -v sprite-env > /dev/null; then
+    mkdir -p "$root_cache_dir" 2> /dev/null || sudo -n install -d -m 1777 "$root_cache_dir"
     mkdir -p "$root_cache_dir/go-mod" "$HOME/.cache/go-build" "$HOME/.cache/go-tmp"
     go env -w GOMODCACHE="$root_cache_dir/go-mod" GOCACHE="$HOME/.cache/go-build" GOTMPDIR="$HOME/.cache/go-tmp"
     return
@@ -678,6 +679,7 @@ go_caches() {
 
 mise_data() {
   if command -v sprite-env > /dev/null && [ ! -d "$HOME/.local/share/mise" ]; then
+    mkdir -p "$root_cache_dir" 2> /dev/null || sudo -n install -d -m 1777 "$root_cache_dir"
     mkdir -p "$root_cache_dir/mise" "$HOME/.local/share"
     ln -sfnT "$root_cache_dir/mise" "$HOME/.local/share/mise"
   fi

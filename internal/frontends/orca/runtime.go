@@ -15,6 +15,7 @@ import (
 
 	"github.com/yasyf/cc-remote/internal/config"
 	"github.com/yasyf/cc-remote/internal/images"
+	"github.com/yasyf/cc-remote/internal/providers"
 	"github.com/yasyf/cc-remote/internal/remote"
 )
 
@@ -49,6 +50,7 @@ type Runtime struct {
 	Port            int
 	Advertise       string
 	Supervised      bool
+	Supervisor      providers.Supervisor
 	Restart         bool
 	GoBuildJobs     int
 	CargoBuildJobs  int
@@ -182,22 +184,56 @@ func (r Runtime) Launcher() string {
 }
 
 func (r Runtime) start() string {
-	if !r.Supervised {
+	supervisor := r.Supervisor
+	if supervisor == "" {
+		if r.Supervised {
+			supervisor = providers.SupervisorSpriteEnv
+		} else {
+			supervisor = providers.SupervisorSetsid
+		}
+	}
+	switch supervisor {
+	case providers.SupervisorSetsid:
 		return `nohup setsid "` + launcher + `" > /dev/null 2>&1 < /dev/null &`
+	case providers.SupervisorSystemd:
+		unit := "$HOME/.config/systemd/user/" + RuntimeService + ".service"
+		lines := []string{
+			`mkdir -p "$HOME/.config/systemd/user"`,
+			`cat > "` + unit + `" <<UNIT`,
+			"[Unit]",
+			"Description=cc-remote Orca runtime",
+			"[Service]",
+			"Type=simple",
+			"ExecStart=" + launcher,
+			"Restart=on-failure",
+			"RestartSec=2",
+			"[Install]",
+			"WantedBy=default.target",
+			"UNIT",
+			"systemctl --user daemon-reload",
+		}
+		if r.Restart {
+			lines = append(lines, `rm -f "`+readyFile+`"`, "systemctl --user enable "+RuntimeService+".service >&2", "systemctl --user restart "+RuntimeService+".service >&2")
+		} else {
+			lines = append(lines, "systemctl --user enable --now "+RuntimeService+".service >&2")
+		}
+		return strings.Join(lines, "\n")
+	case providers.SupervisorSpriteEnv:
+		create := `create_sprite_service ` + RuntimeService + ` --cmd "` + launcher + `"`
+		lines := []string{
+			remote.CreateServiceFunc(spriteEnv),
+			"if " + spriteEnv + " services get cc-remote-payload > /dev/null 2>&1; then",
+			"  " + create + " --needs cc-remote-payload --duration 1ms --no-stream >&2",
+			"else",
+			"  " + create + " --duration 1ms --no-stream >&2",
+			"fi",
+		}
+		if r.Restart {
+			lines = append(lines, `rm -f "`+readyFile+`"`, spriteEnv+" services restart "+RuntimeService+" >&2")
+		}
+		return strings.Join(lines, "\n")
 	}
-	create := `create_sprite_service ` + RuntimeService + ` --cmd "` + launcher + `"`
-	lines := []string{
-		remote.CreateServiceFunc(spriteEnv),
-		"if " + spriteEnv + " services get cc-remote-payload > /dev/null 2>&1; then",
-		"  " + create + " --needs cc-remote-payload --duration 1ms --no-stream >&2",
-		"else",
-		"  " + create + " --duration 1ms --no-stream >&2",
-		"fi",
-	}
-	if r.Restart {
-		lines = append(lines, `rm -f "`+readyFile+`"`, spriteEnv+" services restart "+RuntimeService+" >&2")
-	}
-	return strings.Join(lines, "\n")
+	panic("unknown orca runtime supervisor " + string(supervisor))
 }
 
 func (r Runtime) EnsureScript() string {

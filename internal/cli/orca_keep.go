@@ -25,6 +25,7 @@ import (
 	"github.com/yasyf/cc-remote/internal/providers"
 	"github.com/yasyf/cc-remote/internal/state"
 	"github.com/yasyf/cc-remote/internal/version"
+	"github.com/yasyf/cc-remote/internal/workspace"
 )
 
 const (
@@ -33,13 +34,19 @@ const (
 )
 
 var (
-	keepEvery    = 30 * time.Second
-	reopenWithin = 2 * time.Minute
-	answerWithin = time.Minute
-	storageGone  = 10 * time.Minute
+	keepEvery         = 30 * time.Second
+	reopenWithin      = 2 * time.Minute
+	answerWithin      = time.Minute
+	storageGone       = 10 * time.Minute
+	withReopenTimeout = func(ctx context.Context, _ string, within time.Duration) (context.Context, context.CancelFunc) {
+		return context.WithTimeout(ctx, within)
+	}
 )
 
-type storageCheck func(ctx context.Context, task *orcaTask) error
+type (
+	storageCheck func(ctx context.Context, task *orcaTask) error
+	ttlExtender  func(ctx context.Context, task *orcaTask) error
+)
 
 var keepCommand = func(dir state.Dir, config string) (*exec.Cmd, error) {
 	helper, err := os.Executable()
@@ -143,16 +150,20 @@ these connections for the moment between the two processes, and Orca connects ag
 				_, err = pruneEnvironments(ctx, session, orca.NewClient(runner), false)
 				return err
 			}
-			open := func(task *orcaTask) (providers.Provider, error) {
+			taskConfig := func(task *orcaTask) (*config.Config, error) {
 				kept, err := os.ReadFile(cfg.State().OrcaKept(task.Workspace))
 				if err != nil && !errors.Is(err, fs.ErrNotExist) {
 					return nil, err
 				}
-				source := cfg
 				if len(kept) > 0 {
-					if source, err = config.Load(string(kept)); err != nil {
-						return nil, err
-					}
+					return config.Load(string(kept))
+				}
+				return cfg, nil
+			}
+			open := func(task *orcaTask) (providers.Provider, error) {
+				source, err := taskConfig(task)
+				if err != nil {
+					return nil, err
 				}
 				return openProvider(source, task.Provider)
 			}
@@ -167,6 +178,17 @@ these connections for the moment between the two processes, and Orca connects ag
 				}
 				return checker.CheckStorage(ctx, task.Machine)
 			}
+			extend := func(ctx context.Context, task *orcaTask) error {
+				source, err := taskConfig(task)
+				if err != nil {
+					return err
+				}
+				provider, err := openProvider(source, task.Provider)
+				if err != nil {
+					return err
+				}
+				return extendKeptTask(ctx, source, provider, task)
+			}
 			binary, err := os.Executable()
 			if err != nil {
 				return err
@@ -176,7 +198,7 @@ these connections for the moment between the two processes, and Orca connects ag
 				newRenewal(config.KeyAWS, captureAWS, orca.AWSScript),
 			}
 			self := successor{Version: version.String(), Binary: binary, Config: cfg.Path}
-			return keepForwards(cmd.Context(), cfg.State(), slog.Default(), prune, storage, open, renewals, self)
+			return keepForwards(cmd.Context(), cfg.State(), slog.Default(), prune, storage, extend, open, renewals, self)
 		},
 	}
 	flags.bind(cmd)
@@ -217,7 +239,31 @@ func spawnKeeper(dir state.Dir, config string) error {
 	return cmd.Process.Release()
 }
 
-func keepForwards(ctx context.Context, dir state.Dir, log *slog.Logger, prune func(context.Context) error, storage storageCheck, open taskProvider, renewals []*renewal, self successor) error {
+func extendKeptTask(ctx context.Context, cfg *config.Config, provider providers.Provider, task *orcaTask) error {
+	if _, ok := provider.(providers.Extender); !ok {
+		return nil
+	}
+	sized, ok := provider.(interface{ TTL() time.Duration })
+	if !ok || sized.TTL() <= 0 {
+		return nil
+	}
+	session, err := workspace.Open(cfg, provider, task.Provider, task.Profile, platform(provider.Traits()))
+	if err != nil {
+		return err
+	}
+	record, err := session.Recorded(task.Workspace)
+	if err != nil {
+		return err
+	}
+	deadline := record.RecordedDeadline()
+	if deadline.IsZero() || deadline.Sub(session.Now()) > sized.TTL()/2 {
+		return nil
+	}
+	_, err = session.Extend(ctx, task.Workspace, sized.TTL())
+	return err
+}
+
+func keepForwards(ctx context.Context, dir state.Dir, log *slog.Logger, prune func(context.Context) error, storage storageCheck, extend ttlExtender, open taskProvider, renewals []*renewal, self successor) error {
 	for {
 		unlock, held, err := state.TryLock(dir.OrcaKeeper())
 		if err != nil {
@@ -226,7 +272,7 @@ func keepForwards(ctx context.Context, dir state.Dir, log *slog.Logger, prune fu
 		if !held {
 			return offerSuccessor(dir, self)
 		}
-		next, err := holdForwards(ctx, dir, log, prune, storage, open, renewals, self)
+		next, err := holdForwards(ctx, dir, log, prune, storage, extend, open, renewals, self)
 		unlock()
 		if err != nil {
 			return err
@@ -247,10 +293,10 @@ func keepForwards(ctx context.Context, dir state.Dir, log *slog.Logger, prune fu
 	}
 }
 
-func holdForwards(ctx context.Context, dir state.Dir, log *slog.Logger, prune func(context.Context) error, storage storageCheck, open taskProvider, renewals []*renewal, self successor) (*successor, error) {
+func holdForwards(ctx context.Context, dir state.Dir, log *slog.Logger, prune func(context.Context) error, storage storageCheck, extend ttlExtender, open taskProvider, renewals []*renewal, self successor) (*successor, error) {
 	ticker := time.NewTicker(keepEvery)
 	defer ticker.Stop()
-	k := newKeeper(dir, log, storage, open, renewals)
+	k := newKeeper(dir, log, storage, extend, open, renewals)
 	holding, stop := context.WithCancelCause(ctx)
 	k.running.Go(func() { k.held.run(holding) })
 	defer func() {
@@ -302,6 +348,7 @@ type keeper struct {
 	dir      state.Dir
 	log      *slog.Logger
 	storage  storageCheck
+	extend   ttlExtender
 	open     taskProvider
 	held     *proxies
 	renewals []*renewal
@@ -319,8 +366,8 @@ type keptTask struct {
 	since time.Time
 }
 
-func newKeeper(dir state.Dir, log *slog.Logger, storage storageCheck, open taskProvider, renewals []*renewal) *keeper {
-	return &keeper{dir: dir, log: log, storage: storage, open: open, held: newProxies(dir, log, open), renewals: renewals, tasks: map[string]*keptTask{}}
+func newKeeper(dir state.Dir, log *slog.Logger, storage storageCheck, extend ttlExtender, open taskProvider, renewals []*renewal) *keeper {
+	return &keeper{dir: dir, log: log, storage: storage, extend: extend, open: open, held: newProxies(dir, log, open), renewals: renewals, tasks: map[string]*keptTask{}}
 }
 
 func newKeptTask(name string) *keptTask {
@@ -388,6 +435,11 @@ func (k *keeper) pass(ctx context.Context, kept *keptTask) (bool, error) {
 		k.held.revive(ctx, task)
 		if k.held.resting(kept.name) {
 			return true, nil
+		}
+	}
+	if k.extend != nil {
+		if err := k.extend(ctx, task); err != nil {
+			k.log.Warn("extending a kept workspace's TTL failed, and the next pass tries again", "workspace", kept.name, "error", err)
 		}
 	}
 	lines := k.linesOf(kept.name)
@@ -522,7 +574,7 @@ func reopenForward(ctx context.Context, dir state.Dir, held *proxies, task *orca
 	if task.proxied() {
 		return false, held.failure(task.Workspace)
 	}
-	ctx, cancel := context.WithTimeout(ctx, reopenWithin)
+	ctx, cancel := withReopenTimeout(ctx, task.Workspace, reopenWithin)
 	defer cancel()
 	if task.Forward.up(ctx) {
 		return false, nil

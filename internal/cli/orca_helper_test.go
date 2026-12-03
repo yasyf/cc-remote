@@ -46,6 +46,7 @@ func TestSelectHelperPinsTheRunningSpritesRelease(t *testing.T) {
 		{"no helper keeps the Mac bootstrap", "sprites", nil, "0.20.0", false, ""},
 		{"namespace keeps the Mac bootstrap", "namespace", testHelper(), "0.20.0", false, ""},
 		{"the running sprites release", "sprites", testHelper(), "0.20.0", true, ""},
+		{"the running boat release", "boat", testHelper(), "0.20.0", true, ""},
 		{"another running release", "sprites", testHelper(), "0.21.0", false, "orca.bootstrap_helper pins cc-remote 0.20.0, and this is cc-remote 0.21.0"},
 		{"an unstamped build", "sprites", testHelper(), "dev", false, "and this is cc-remote dev"},
 	}

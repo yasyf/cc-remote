@@ -25,6 +25,7 @@ import (
 	"github.com/yasyf/cc-remote/internal/frontends/orca"
 	"github.com/yasyf/cc-remote/internal/images"
 	"github.com/yasyf/cc-remote/internal/providers"
+	"github.com/yasyf/cc-remote/internal/providers/boat"
 	"github.com/yasyf/cc-remote/internal/providers/sprites"
 	"github.com/yasyf/cc-remote/internal/remote"
 	"github.com/yasyf/cc-remote/internal/state"
@@ -168,8 +169,8 @@ var (
 )
 
 func warmable(session *workspace.Session) error {
-	if session.Kind != sprites.Name {
-		return fmt.Errorf("the warm pool keeps only %s workspaces, not %s ones", sprites.Name, session.Kind)
+	if session.Kind != sprites.Name && session.Kind != boat.Name {
+		return fmt.Errorf("the warm pool keeps only %s and %s workspaces, not %s ones", sprites.Name, boat.Name, session.Kind)
 	}
 	return session.Poolable()
 }
@@ -589,6 +590,9 @@ func (p *orcaPool) build(ctx context.Context, spare *reservation) error {
 	result, err := p.session.CreateSpare(ctx, member.Name, workspace.Source{Ref: p.session.Config.Ref})
 	if err == nil {
 		member.Pregrant, err = p.pregrant(ctx, result)
+	}
+	if err == nil && p.session.Kind == boat.Name {
+		err = p.session.Suspend(ctx, member.Name)
 	}
 	if err != nil {
 		member.State, member.Failure = memberFailed, failureOf(err)

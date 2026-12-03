@@ -148,7 +148,7 @@ func TestOrcaRecipes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := create + " --provider sprites --profile lean --connection ssh --config " + example
+			want := create + " --provider boat --profile lean --connection ssh --config " + example
 			if len(entries) == 0 || entries[0].Create != want {
 				t.Errorf("--binary %q: first create = %+v, want %q", binary, entries, want)
 			}

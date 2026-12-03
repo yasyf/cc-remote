@@ -19,37 +19,80 @@ type Records struct {
 type record struct {
 	Labels  map[string]string `json:"labels"`
 	Created time.Time         `json:"created"`
+	Steps   map[string]string `json:"steps,omitempty"`
 }
 
 func (r Records) path(id string) string { return filepath.Join(r.Dir, id+".json") }
 
-func (r Records) Labels(id string, created time.Time) (map[string]string, error) {
+func (r Records) read(id string) (record, bool, error) {
 	raw, err := os.ReadFile(r.path(id))
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return record{}, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return record{}, false, err
 	}
 	var saved record
 	if err := json.Unmarshal(raw, &saved); err != nil {
-		return nil, fmt.Errorf("%s: %w", r.path(id), err)
+		return record{}, false, fmt.Errorf("%s: %w", r.path(id), err)
 	}
-	if !saved.Created.Equal(created) {
-		return nil, nil
+	return saved, true, nil
+}
+
+func (r Records) write(id string, saved record) error {
+	if err := os.MkdirAll(r.Dir, 0o700); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(saved)
+	if err != nil {
+		return err
+	}
+	return WriteFileAtomic(r.path(id), raw, 0o600)
+}
+
+func (r Records) Labels(id string, created time.Time) (map[string]string, error) {
+	saved, ok, err := r.read(id)
+	if err != nil || !ok || !saved.Created.Equal(created) {
+		return nil, err
 	}
 	return saved.Labels, nil
 }
 
 func (r Records) Save(id string, labels map[string]string, created time.Time) error {
-	if err := os.MkdirAll(r.Dir, 0o700); err != nil {
-		return err
+	return r.write(id, record{Labels: labels, Created: created})
+}
+
+func (r Records) Step(id, step string) (string, bool, error) {
+	saved, ok, err := r.read(id)
+	if err != nil || !ok {
+		return "", false, err
 	}
-	raw, err := json.Marshal(record{Labels: labels, Created: created})
+	pid, found := saved.Steps[step]
+	return pid, found, nil
+}
+
+func (r Records) SaveStep(id, step, pid string) error {
+	saved, _, err := r.read(id)
 	if err != nil {
 		return err
 	}
-	return WriteFileAtomic(r.path(id), raw, 0o600)
+	if saved.Steps == nil {
+		saved.Steps = map[string]string{}
+	}
+	saved.Steps[step] = pid
+	return r.write(id, saved)
+}
+
+func (r Records) RemoveStep(id, step string) error {
+	saved, ok, err := r.read(id)
+	if err != nil || !ok {
+		return err
+	}
+	if _, found := saved.Steps[step]; !found {
+		return nil
+	}
+	delete(saved.Steps, step)
+	return r.write(id, saved)
 }
 
 func WriteFileAtomic(path string, data []byte, perm fs.FileMode) error {

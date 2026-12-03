@@ -25,6 +25,7 @@ import (
 	"github.com/yasyf/cc-remote/internal/frontends/orca"
 	"github.com/yasyf/cc-remote/internal/images"
 	"github.com/yasyf/cc-remote/internal/providers"
+	"github.com/yasyf/cc-remote/internal/providers/boat"
 	"github.com/yasyf/cc-remote/internal/providers/sprites"
 	"github.com/yasyf/cc-remote/internal/remote"
 	"github.com/yasyf/cc-remote/internal/state"
@@ -245,7 +246,7 @@ var forwardCommand = func(workspace, config string) (*exec.Cmd, error) {
 	return exec.Command(helper, "orca", "forward", workspace, "--config", config), nil
 }
 
-func (t *orcaTask) proxied() bool { return t.Provider == sprites.Name }
+func (t *orcaTask) proxied() bool { return t.Provider == sprites.Name || t.Provider == boat.Name }
 
 func (t *orcaTask) up(ctx context.Context) bool {
 	switch {
@@ -409,7 +410,7 @@ func (l *orcaLaunch) opening(dir state.Dir, name string, runtime orca.Runtime) (
 	case !recorded:
 		return openExisting, nil
 	case !runtime.Supervised:
-		return 0, fmt.Errorf("%s already has an Orca task under %s, and continuing it restarts the machine's Orca runtime, which only a sprite-env service does", name, dir)
+		return 0, fmt.Errorf("%s already has an Orca task under %s, and continuing it restarts the machine's Orca runtime, which only a sprite-env or systemd service does", name, dir)
 	}
 	return openContinued, nil
 }
@@ -628,7 +629,7 @@ recorded machine and keeps its checkout as it is, uncommitted work included. A w
 its first worker, and earlier Orca runtime state on its machine is refused. A workspace whose Orca task is
 recorded is continued: prepare closes that task's forward, removes its Orca environment, and restarts the
 machine's Orca runtime service, which ends any worker the earlier task left running, then starts the new worker
-and replaces the task record and the brief. Only a machine whose runtime runs as a sprite-env service is
+and replaces the task record and the brief. Only a machine whose runtime runs as a sprite-env or systemd service is
 continued. It refuses a machine without the workspace's ownership and a checkout or origin that differs from the
 config, and it takes no --ref.
 
@@ -1240,7 +1241,8 @@ func orcaRuntime(session *workspace.Session) (orca.Runtime, error) {
 		Entry:           dir + "/" + cfg.Orca.Entry,
 		Display:         cfg.Orca.Display,
 		Args:            cfg.Orca.Args,
-		Supervised:      traits.Supervisor == providers.SupervisorSpriteEnv,
+		Supervised:      traits.Supervisor == providers.SupervisorSpriteEnv || traits.Supervisor == providers.SupervisorSystemd,
+		Supervisor:      traits.Supervisor,
 		GoBuildJobs:     traits.GoBuildJobs,
 		CargoBuildJobs:  traits.CargoBuildJobs,
 		GoMemoryLimit:   traits.GoMemoryLimit,

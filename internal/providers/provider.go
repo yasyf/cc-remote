@@ -29,6 +29,12 @@ type Streamer interface {
 	Stream(ctx context.Context, id string, cmd []string, stdin io.Reader, stdout io.Writer) (Result, error)
 }
 
+type Detacher interface {
+	Detach(ctx context.Context, id string, cmd []string, stdin io.Reader) (string, error)
+	Attach(ctx context.Context, id, pid string, offset int, stdout io.Writer) (int, error)
+	Kill(ctx context.Context, id, pid string) error
+}
+
 type Extender interface {
 	Extend(ctx context.Context, id string, by time.Duration) (time.Time, error)
 }
@@ -66,6 +72,7 @@ type Supervisor string
 const (
 	SupervisorSpriteEnv Supervisor = "sprite-env"
 	SupervisorSetsid    Supervisor = "setsid"
+	SupervisorSystemd   Supervisor = "systemd"
 )
 
 type Traits struct {
@@ -108,6 +115,7 @@ type Machine struct {
 	Provider  string
 	State     State
 	CreatedAt time.Time
+	Deadline  time.Time
 	Labels    map[string]string
 	Compute   *ComputeInstance
 }

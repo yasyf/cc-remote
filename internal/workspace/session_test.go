@@ -27,7 +27,7 @@ func TestTheExampleConfigRendersItsInventoryForEveryProfileAndProvider(t *testin
 	platforms := map[string]string{namespace.Name: configured.Platform}
 	for profile, spec := range cfg.Profiles {
 		for provider, machine := range spec.Machine {
-			r, err := render(cfg, profile, machine, machine.Payload != nil, platforms[provider])
+			r, err := render(cfg, provider, profile, machine, machine.Payload != nil, platforms[provider])
 			if err != nil {
 				t.Errorf("%s on %s: %v", profile, provider, err)
 				continue
@@ -68,7 +68,7 @@ func TestOnlyThePayloadAndPackagesDigestsMoveTheStamp(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r, err := render(cfg, "lean", config.Machine{Payload: tt.payload}, tt.payload != nil, "")
+			r, err := render(cfg, "sprites", "lean", config.Machine{Payload: tt.payload}, tt.payload != nil, "")
 			if err != nil {
 				t.Fatal(err)
 			}

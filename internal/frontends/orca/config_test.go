@@ -23,9 +23,9 @@ func TestSourceOf(t *testing.T) {
 	cfg := exampleConfig(t)
 	cfg.Profiles["bare"] = config.Profile{}
 	want := orca.Source{
-		Provider: "sprites",
+		Provider: "boat",
 		Profile:  "lean",
-		Profiles: map[string][]string{"lean": {"namespace", "sprites"}, "full": {"namespace"}, "bare": {"sprites"}},
+		Profiles: map[string][]string{"lean": {"boat", "namespace", "sprites"}, "full": {"boat", "namespace"}, "bare": {"boat"}},
 		Servers:  map[string]bool{"namespace": true},
 	}
 	if got := orca.SourceOf(cfg); !reflect.DeepEqual(got, want) {

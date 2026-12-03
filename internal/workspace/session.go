@@ -25,6 +25,7 @@ import (
 	"github.com/yasyf/cc-remote/internal/config"
 	"github.com/yasyf/cc-remote/internal/images"
 	"github.com/yasyf/cc-remote/internal/providers"
+	"github.com/yasyf/cc-remote/internal/providers/boat"
 	"github.com/yasyf/cc-remote/internal/state"
 	"github.com/yasyf/cc-remote/internal/tailnet"
 )
@@ -93,7 +94,7 @@ func Open(cfg *config.Config, provider providers.Provider, kind, profile string,
 	if supervisor := provider.Traits().Supervisor; machine.Payload != nil && supervisor != providers.SupervisorSpriteEnv {
 		return nil, fmt.Errorf("profile %s: machine %s mounts a payload, which only a %s host remounts at boot; provider %s runs %s", profile, kind, providers.SupervisorSpriteEnv, kind, supervisor)
 	}
-	rendered, err := render(cfg, profile, machine, machine.Payload != nil, provider.Traits().Platform)
+	rendered, err := render(cfg, kind, profile, machine, machine.Payload != nil, provider.Traits().Platform)
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +157,7 @@ type rendered struct {
 	captainHook      bool
 }
 
-func render(cfg *config.Config, profile string, machine config.Machine, payload bool, platform string) (rendered, error) {
+func render(cfg *config.Config, kind, profile string, machine config.Machine, payload bool, platform string) (rendered, error) {
 	inventory, err := images.Load(cfg.ScriptPath(cfg.Inventory))
 	if err != nil {
 		return rendered{}, err
@@ -184,6 +185,11 @@ func render(cfg *config.Config, profile string, machine config.Machine, payload 
 			packages = machine.Payload.Packages.SHA256
 		}
 		out.stamp = images.Stamp(scripts, nil, payload, packages)
+		return out, nil
+	}
+	if kind == boat.Name {
+		out.stamp = images.Stamp(scripts, nil, "", "")
+		out.imageSpec = scripts.Fingerprint()
 		return out, nil
 	}
 	image, err := images.RenderImage(inventory, profile, platform)
@@ -250,7 +256,7 @@ func (s *Session) spec(name string, labels map[string]string, allocated func(con
 
 func (s *Session) allocated(record *Record) func(context.Context, providers.Machine) error {
 	return func(ctx context.Context, machine providers.Machine) error {
-		record.Machine, record.Compute = machine.ID, machine.Compute
+		record.Machine, record.Compute, record.Deadline = machine.ID, machine.Compute, machine.Deadline
 		if err := s.save(record); err != nil {
 			return err
 		}
@@ -410,6 +416,11 @@ func (s *Session) create(ctx context.Context, name string, source Source, labels
 	if err := source.Validate(); err != nil {
 		return nil, err
 	}
+	if s.Kind == boat.Name {
+		if err := images.CheckSnapshot(s.image, s.Profile, s.Scripts.Fingerprint()); err != nil {
+			return nil, err
+		}
+	}
 	held, err := s.State.Hold(name)
 	if err != nil {
 		return nil, err
@@ -441,7 +452,9 @@ func (s *Session) create(ctx context.Context, name string, source Source, labels
 		machine, err = s.Provider.Create(ctx, s.spec(name, labels, s.allocated(record)))
 		return err
 	})
-	record.Machine, record.Compute = machine.ID, machine.Compute
+	if machine.ID != "" {
+		record.Machine, record.Compute, record.Deadline = machine.ID, machine.Compute, machine.Deadline
+	}
 	if created != nil {
 		sourcing.stop()
 		return nil, s.unmade(record, created)
@@ -661,7 +674,7 @@ func (s *Session) installLanes(run *lanes, machine string, staged transfers) (mo
 }
 
 func (s *Session) adopt(ctx context.Context, machine string) error {
-	if s.inPlace() {
+	if s.inPlace() || s.baked == nil {
 		return nil
 	}
 	var baked []byte
@@ -721,7 +734,14 @@ func (s *Session) limitMemory(ctx context.Context, machine string) error {
 		return nil
 	}
 	return s.timed(ctx, laneMain, "memory.limit", machine, func(ctx context.Context) error {
-		return s.Scripts.LimitMemory(ctx, s.exec(machine), traits.MemoryMax, traits.MemoryHigh)
+		switch traits.Supervisor {
+		case providers.SupervisorSpriteEnv:
+			return s.Scripts.LimitMemory(ctx, s.exec(machine), traits.MemoryMax, traits.MemoryHigh)
+		case providers.SupervisorSystemd:
+			return s.Scripts.LimitMemorySystemd(ctx, s.exec(machine), traits.MemoryMax, traits.MemoryHigh)
+		default:
+			return fmt.Errorf("limit memory: unsupported supervisor %q", traits.Supervisor)
+		}
 	})
 }
 
@@ -1331,6 +1351,7 @@ func (s *Session) Reuse(ctx context.Context, name string, source Source) (*Resul
 	if err := s.wake(ctx, record.Machine); err != nil {
 		return nil, err
 	}
+	s.refreshDeadline(ctx, record)
 	if err := s.toolsReady(ctx, record); err != nil {
 		return nil, err
 	}
@@ -1396,11 +1417,20 @@ func (s *Session) deliver(ctx context.Context, record *Record) (*Result, error) 
 	return result, s.save(record)
 }
 
+func (s *Session) refreshDeadline(ctx context.Context, record *Record) {
+	if record.Compute == nil && !record.Deadline.IsZero() {
+		if refreshed, err := s.Provider.Get(ctx, record.Machine); err == nil && !refreshed.Deadline.IsZero() {
+			record.Deadline = refreshed.Deadline
+		}
+	}
+}
+
 func (s *Session) reopen(ctx context.Context, record *Record) error {
 	machine := record.Machine
 	if err := s.wake(ctx, machine); err != nil {
 		return err
 	}
+	s.refreshDeadline(ctx, record)
 	if err := s.readyTools(ctx, record); err != nil {
 		return err
 	}
@@ -1471,14 +1501,17 @@ func (s *Session) Extend(ctx context.Context, name string, by time.Duration) (*R
 	if !ok {
 		return nil, fmt.Errorf("provider %s has no explicit lifetime to extend", s.Kind)
 	}
-	if record.Unverified || record.Compute == nil {
+	if record.Unverified || (record.Compute == nil && record.Deadline.IsZero()) {
 		return nil, fmt.Errorf("%s has no provisioned instance with a recorded deadline to extend", name)
 	}
 	deadline, err := extender.Extend(ctx, record.Machine, by)
 	if err != nil {
 		return nil, err
 	}
-	record.Compute.Deadline = deadline
+	record.Deadline = deadline
+	if record.Compute != nil {
+		record.Compute.Deadline = deadline
+	}
 	return record, s.save(record)
 }
 

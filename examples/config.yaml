@@ -1,9 +1,11 @@
 repository: https://github.com/<org>/<repo>
 ref: main
-provider: sprites
+provider: boat
 profile: lean
 
 providers:
+  boat:
+    ttl: 8h
   sprites:
     org: <sprites-org>
   namespace:
@@ -16,6 +18,7 @@ providers:
     readyTimeout: 10m
 
 workspace_dirs:
+  boat: /home/user
   sprites: /home/sprite
   namespace: /workspaces
 
@@ -23,6 +26,7 @@ profiles:
   lean:
     checkout: shallow
     machine:
+      boat: { image: cc-remote-lean-0000000000000000, size: large }
       sprites: {}
       namespace: { image: <registry/repository@sha256:digest>, size: 8x16 }
   full:
@@ -31,13 +35,13 @@ profiles:
       - ./tools/bootstrap-project.sh
       - ./tools/install-project-deps.sh
     machine:
+      boat: { image: cc-remote-full-0000000000000000, size: large }
       namespace: { image: <registry/repository@sha256:digest>, size: 16x32 }
 
 inventory: ./inventory.yaml
 
 forwards:
   - { label: example, env: EXAMPLE_PORT }
-
 
 tailnet:
   tag: tag:cc-remote

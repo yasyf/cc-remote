@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,7 +23,9 @@ import (
 	"github.com/yasyf/cc-remote/internal/config"
 	"github.com/yasyf/cc-remote/internal/frontends/orca"
 	"github.com/yasyf/cc-remote/internal/providers"
+	"github.com/yasyf/cc-remote/internal/providers/providertest"
 	"github.com/yasyf/cc-remote/internal/state"
+	"github.com/yasyf/cc-remote/internal/workspace"
 )
 
 func standInKeeper(t *testing.T) *atomic.Int32 {
@@ -125,7 +128,7 @@ func holding(t *testing.T, dir state.Dir, log *slog.Logger, renewals ...*renewal
 	ctx, cancel := context.WithCancel(t.Context())
 	held := make(chan error, 1)
 	go func() {
-		_, err := holdForwards(ctx, dir, log, noPrune, storageReachable, noOpen, renewals, successor{})
+		_, err := holdForwards(ctx, dir, log, noPrune, storageReachable, nil, noOpen, renewals, successor{})
 		held <- err
 	}()
 	t.Cleanup(func() {
@@ -165,7 +168,7 @@ func TestKeepReopensAKeptForwardThatExitedAndEndsTheTickOfAStoppedOne(t *testing
 	if _, err := stopLane(t.Context(), w.session, newSavedEnvironments(t).client(), "lane-b"); err != nil {
 		t.Fatalf("stop lane-b = %v", err)
 	}
-	k := newKeeper(dir, quiet, storageReachable, noOpen, nil)
+	k := newKeeper(dir, quiet, storageReachable, nil, noOpen, nil)
 	a, b := newKeptTask("lane-a"), newKeptTask("lane-b")
 
 	if !tick(t, k, a) {
@@ -200,7 +203,7 @@ func TestKeepRunsOncePerStateDirectoryAndExitsWhenNothingIsKept(t *testing.T) {
 	if err != nil || !held {
 		t.Fatalf("hold the keeper lock = %t, %v", held, err)
 	}
-	if err := keepForwards(t.Context(), dir, quiet, noPrune, storageReachable, noOpen, nil, successor{}); err != nil || len(opened()) != 0 {
+	if err := keepForwards(t.Context(), dir, quiet, noPrune, storageReachable, nil, noOpen, nil, successor{}); err != nil || len(opened()) != 0 {
 		t.Errorf("a keep beside a running one = %v, opened %q; want it to exit at once", err, opened())
 	}
 	unlock()
@@ -208,7 +211,7 @@ func TestKeepRunsOncePerStateDirectoryAndExitsWhenNothingIsKept(t *testing.T) {
 	if err := state.Remove(dir.OrcaKept("lane-a")); err != nil {
 		t.Fatal(err)
 	}
-	if err := keepForwards(t.Context(), dir, quiet, noPrune, storageReachable, noOpen, nil, successor{}); err != nil || len(opened()) != 0 {
+	if err := keepForwards(t.Context(), dir, quiet, noPrune, storageReachable, nil, noOpen, nil, successor{}); err != nil || len(opened()) != 0 {
 		t.Errorf("a keep with nothing kept = %v, opened %q; want it to exit at once", err, opened())
 	}
 }
@@ -253,6 +256,26 @@ func TestKeepTicksEachKeptTaskOnItsOwnSoAHungReopenHoldsUpNoOtherForward(t *test
 	within := reopenWithin
 	reopenWithin = 3 * time.Second
 	t.Cleanup(func() { reopenWithin = within })
+	hungStarted := make(chan struct{})
+	var startedOnce sync.Once
+	expireHung := make(chan struct{})
+	origTimeout := withReopenTimeout
+	withReopenTimeout = func(ctx context.Context, workspace string, d time.Duration) (context.Context, context.CancelFunc) {
+		if workspace != "lane-hung" {
+			return context.WithTimeout(ctx, d)
+		}
+		cctx, cancel := context.WithCancel(ctx)
+		startedOnce.Do(func() { close(hungStarted) })
+		go func() {
+			select {
+			case <-expireHung:
+				cancel()
+			case <-cctx.Done():
+			}
+		}()
+		return cctx, cancel
+	}
+	t.Cleanup(func() { withReopenTimeout = origTimeout })
 	w := newWarmPool(t)
 	opened := stubForwards(t, []string{"lane-hung"}, nil)
 	standInKeeper(t)
@@ -275,6 +298,12 @@ func TestKeepTicksEachKeptTaskOnItsOwnSoAHungReopenHoldsUpNoOtherForward(t *test
 	if took := eventually(t, 30*time.Second, "lane-next's reopen", func() bool { return slices.Contains(opened(), "lane-next") }); took >= reopenWithin {
 		t.Errorf("lane-next's forward opened after %s, behind lane-hung's reopen and its %s deadline; want it on its own tick", took, reopenWithin)
 	}
+	select {
+	case <-hungStarted:
+	case <-t.Context().Done():
+		t.Fatal("lane-hung did not start its reopen")
+	}
+	close(expireHung)
 	eventually(t, 30*time.Second, "a log line naming lane-hung's reopen and its deadline", func() bool {
 		return strings.Contains(logged(), "workspace=lane-hung") && strings.Contains(logged(), "did not finish within 3s")
 	})
@@ -330,7 +359,7 @@ func TestKeepReleasesAForwardWhoseMachineKeepsReportingItsStorageGoneAndSaysSoOn
 	w.keptLanes("lane-dead", "lane-down", "lane-live")
 	dir := w.session.Config.State()
 	var logged bytes.Buffer
-	k := newKeeper(dir, slog.New(slog.NewTextHandler(&logged, nil)), storageGoneFor("lane-dead"), noOpen, nil)
+	k := newKeeper(dir, slog.New(slog.NewTextHandler(&logged, nil)), storageGoneFor("lane-dead"), nil, noOpen, nil)
 	dead, down, live := newKeptTask("lane-dead"), newKeptTask("lane-down"), newKeptTask("lane-live")
 
 	if !tick(t, k, dead) {
@@ -386,7 +415,7 @@ func TestKeepSendsEachKeptWorkerEveryGitHubAppTokenTheMacMintsOnceItsForwardIsUp
 		}
 		return string(raw)
 	}
-	k := newKeeper(dir, slog.New(slog.DiscardHandler), storageReachable, noOpen, []*renewal{newRenewal(config.KeyGitHubApp, captureAppToken, orca.GitHubAppScript)})
+	k := newKeeper(dir, slog.New(slog.DiscardHandler), storageReachable, nil, noOpen, []*renewal{newRenewal(config.KeyGitHubApp, captureAppToken, orca.GitHubAppScript)})
 	a, b := newKeptTask("lane-a"), newKeptTask("lane-b")
 	pass := func(line string) {
 		t.Helper()
@@ -488,7 +517,7 @@ func TestKeepSendsEachKeptWorkerANewAWSSessionOnceTheOneItHoldsHasUnderAnHourLef
 	dir := w.session.Config.State()
 	workers := stubAWSWorkers(t)
 	w.keptUnder(keysConfig(t, map[string]string{config.KeyAWS: workers.mints("mint", "")}), "lane-a", "lane-b")
-	k := newKeeper(dir, slog.New(slog.DiscardHandler), storageReachable, noOpen, []*renewal{newRenewal(config.KeyAWS, captureAWS, orca.AWSScript)})
+	k := newKeeper(dir, slog.New(slog.DiscardHandler), storageReachable, nil, noOpen, []*renewal{newRenewal(config.KeyAWS, captureAWS, orca.AWSScript)})
 	a, b := newKeptTask("lane-a"), newKeptTask("lane-b")
 	pass := func(session string) {
 		t.Helper()
@@ -520,7 +549,7 @@ func TestKeepRenewsEachTaskWithTheKeysOfTheConfigThatKeptItReadAgainEachPass(t *
 	w.keptUnder(withAWS, "lane-a", "lane-b")
 	w.keptUnder(withoutAWS, "lane-c")
 	w.keptUnder("", "lane-old")
-	k := newKeeper(dir, slog.New(slog.DiscardHandler), storageReachable, noOpen, []*renewal{newRenewal(config.KeyAWS, captureAWS, orca.AWSScript)})
+	k := newKeeper(dir, slog.New(slog.DiscardHandler), storageReachable, nil, noOpen, []*renewal{newRenewal(config.KeyAWS, captureAWS, orca.AWSScript)})
 	lanes := []*keptTask{newKeptTask("lane-a"), newKeptTask("lane-b"), newKeptTask("lane-c"), newKeptTask("lane-old")}
 
 	keepPass(t, k, lanes...)
@@ -572,7 +601,7 @@ func TestAKeepOfANewerReleaseTakesOverFromTheRunningOne(t *testing.T) {
 		t.Fatalf("hold the keeper lock = %t, %v", held, err)
 	}
 	for _, offered := range []successor{newer, older, {Version: "dev", Binary: "/dev/cc-remote"}} {
-		if err := keepForwards(t.Context(), dir, quiet, noPrune, storageReachable, noOpen, nil, offered); err != nil {
+		if err := keepForwards(t.Context(), dir, quiet, noPrune, storageReachable, nil, noOpen, nil, offered); err != nil {
 			t.Fatalf("a %s keep beside the running one = %v; want it to exit at once", offered.Version, err)
 		}
 	}
@@ -583,7 +612,7 @@ func TestAKeepOfANewerReleaseTakesOverFromTheRunningOne(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if err := keepForwards(ctx, dir, quiet, noPrune, storageReachable, noOpen, nil, running); !errors.Is(err, context.DeadlineExceeded) {
+	if err := keepForwards(ctx, dir, quiet, noPrune, storageReachable, nil, noOpen, nil, running); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("the 0.27.9 keep = %v; want it to keep holding after the handoff failed", err)
 	}
 	if !slices.Equal(started, []successor{newer}) {
@@ -598,7 +627,7 @@ func TestAKeepOfANewerReleaseTakesOverFromTheRunningOne(t *testing.T) {
 	}
 	ctx, cancel = context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if err := keepForwards(ctx, dir, quiet, noPrune, storageReachable, noOpen, nil, running); !errors.Is(err, context.DeadlineExceeded) || len(started) != 1 {
+	if err := keepForwards(ctx, dir, quiet, noPrune, storageReachable, nil, noOpen, nil, running); !errors.Is(err, context.DeadlineExceeded) || len(started) != 1 {
 		t.Errorf("the 0.27.9 keep beside a recorded 0.27.8 successor = %v, started %+v; want no handoff to an older release", err, started)
 	}
 }
@@ -627,5 +656,99 @@ func TestTheInstalledKeeperIsTheNewestReleaseOnPathAskedFromTheStateDirectory(t 
 	got, ok := installedKeeper(t.Context(), dir)
 	if want := (successor{Version: "0.27.68", Binary: filepath.Join(path[1], "cc-remote")}); !ok || got != want {
 		t.Fatalf("installedKeeper() = %+v, %t; want %+v", got, ok, want)
+	}
+}
+
+type fakeTTLExtender struct {
+	*providertest.Fake
+	ttl     time.Duration
+	granted time.Time
+	asked   []time.Duration
+}
+
+func (f *fakeTTLExtender) TTL() time.Duration { return f.ttl }
+
+func (f *fakeTTLExtender) Extend(_ context.Context, _ string, by time.Duration) (time.Time, error) {
+	f.asked = append(f.asked, by)
+	return f.granted, nil
+}
+
+func TestKeepExtendsKeptWorkspaceTTL(t *testing.T) {
+	dir := t.TempDir()
+	invPath := filepath.Join(dir, "inventory.yaml")
+	if err := os.WriteFile(invPath, []byte("version: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := state.Dir(filepath.Join(dir, "state"))
+	cfgPath := filepath.Join(dir, "config.yaml")
+	body := "repository: https://github.com/example/app\n" +
+		"ref: main\n" +
+		"provider: boat\n" +
+		"profile: lean\n" +
+		"state_dir: " + string(stateDir) + "\n" +
+		"providers:\n  boat: {}\n" +
+		"workspace_dirs:\n  boat: /home/user\n" +
+		"profiles:\n  lean:\n    checkout: shallow\n    machine:\n      boat: { image: cc-remote-lean-0123456789abcdef, size: large }\n" +
+		"inventory: ./inventory.yaml\n"
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := &providertest.Fake{
+		Facts: providers.Traits{TailnetMode: providers.TailnetKernel, Supervisor: providers.SupervisorSystemd, Platform: "linux/amd64"},
+	}
+	now := time.Now().UTC()
+	nextDeadline := now.Add(8 * time.Hour)
+	provider := &fakeTTLExtender{Fake: base, ttl: 8 * time.Hour, granted: nextDeadline}
+	task := &orcaTask{Workspace: "lane-boat", Provider: "boat", Profile: "lean", Machine: "sb_1"}
+
+	if err := state.Save(stateDir.Workspace("lane-boat"), workspace.Record{
+		Name: "lane-boat", Provider: "boat", Profile: "lean", Machine: "sb_1", Deadline: now.Add(6 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := extendKeptTask(t.Context(), cfg, provider, task); err != nil {
+		t.Fatalf("extend fresh deadline = %v", err)
+	}
+	if len(provider.asked) != 0 {
+		t.Errorf("fresh deadline extended %v, want none", provider.asked)
+	}
+
+	if err := state.Save(stateDir.Workspace("lane-boat"), workspace.Record{
+		Name: "lane-boat", Provider: "boat", Profile: "lean", Machine: "sb_1", Deadline: now.Add(2 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := extendKeptTask(t.Context(), cfg, provider, task); err != nil {
+		t.Fatalf("extend aging deadline = %v", err)
+	}
+	if !slices.Equal(provider.asked, []time.Duration{8 * time.Hour}) {
+		t.Errorf("extended = %v, want [8h]", provider.asked)
+	}
+	var saved workspace.Record
+	if found, err := state.Load(stateDir.Workspace("lane-boat"), &saved); err != nil || !found || !saved.RecordedDeadline().Equal(nextDeadline) {
+		t.Errorf("saved deadline = %v (%v, %v), want %v", saved.RecordedDeadline(), found, err, nextDeadline)
+	}
+
+	if err := extendKeptTask(t.Context(), cfg, base, task); err != nil {
+		t.Errorf("non-extender returned %v, want nil", err)
+	}
+
+	w := newWarmPool(t)
+	stubForwards(t, nil, nil)
+	standInKeeper(t)
+	w.keptLanes("lane-a")
+	extended := 0
+	k := newKeeper(w.session.Config.State(), slog.New(slog.DiscardHandler), storageReachable, func(_ context.Context, got *orcaTask) error {
+		if got.Workspace == "lane-a" {
+			extended++
+		}
+		return nil
+	}, noOpen, nil)
+	if !tick(t, k, newKeptTask("lane-a")) || extended != 1 {
+		t.Errorf("keeper pass extended = %d, want 1", extended)
 	}
 }

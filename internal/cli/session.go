@@ -313,7 +313,7 @@ like namespace, support it; nothing renews it again on its own.`,
 			if err != nil {
 				return err
 			}
-			return emit(cmd.OutOrStdout(), extended{Name: record.Name, Machine: record.Machine, Deadline: record.Compute.Deadline})
+			return emit(cmd.OutOrStdout(), extended{Name: record.Name, Machine: record.Machine, Deadline: record.RecordedDeadline()})
 		},
 	}
 	flags.bind(cmd)

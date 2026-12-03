@@ -1,14 +1,24 @@
 package cli
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/yasyf/cc-remote/internal/config"
+	"github.com/yasyf/cc-remote/internal/images"
+	"github.com/yasyf/cc-remote/internal/providers/boat"
 )
 
 const buildInventory = "version: 1\nimage:\n  name: agent-host\n  base: ubuntu:24.04@sha256:" +
@@ -82,5 +92,238 @@ func TestImageBuildRefusesAnUnsupportedPlatformBeforeAnyProviderCall(t *testing.
 		if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("image platform %q", platform)) {
 			t.Errorf("%s: Execute() error = %v", platform, err)
 		}
+	}
+}
+
+func TestBuildBoatSnapshotInstallsScrubsSavesAndRefusesLeftovers(t *testing.T) {
+	dir := t.TempDir()
+	invPath := filepath.Join(dir, "inventory.yaml")
+	invYAML := `version: 1
+system:
+  - name: claude
+    version: 2.1.1
+    url: https://example.test/claude
+    sha256: 0000000000000000000000000000000000000000000000000000000000000001
+    format: binary
+    verify: [--version]
+`
+	if err := os.WriteFile(invPath, []byte(invYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inv, err := images.Load(invPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scripts, err := images.Render(inv, "lean")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSnapshot := images.SnapshotName("lean", scripts.Fingerprint())
+
+	helperFile := filepath.Join(dir, "cc-remote-linux")
+	if err := os.WriteFile(helperFile, []byte("#!/bin/sh\necho helper\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfgYAML := "repository: https://github.com/example/app\n" +
+		"ref: main\n" +
+		"provider: boat\n" +
+		"profile: lean\n" +
+		"state_dir: " + filepath.Join(dir, "state") + "\n" +
+		"providers:\n  boat: {}\n" +
+		"workspace_dirs:\n  boat: /home/user\n" +
+		"profiles:\n  lean:\n    checkout: shallow\n    machine:\n      boat: { image: " + wantSnapshot + ", size: large }\n" +
+		"inventory: ./inventory.yaml\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runCase := func(t *testing.T, failScrub bool) ([]string, string, bool, string, error) {
+		t.Helper()
+		var mu sync.Mutex
+		var cmds []string
+		var savedName string
+		var destroyed bool
+		var createFrom string
+		uploads := map[string]string{}
+		uploaded := map[string][]byte{}
+		exitCodes := map[int]int{}
+		nextPID := 0
+
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/sandboxes":
+				var body struct {
+					From string `json:"from"`
+					Type string `json:"type"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				createFrom = body.From
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"sandbox": map[string]any{"id": "sb_build", "name": "build", "state": "ready", "hydrated": true},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/sandboxes/sb_build":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"sandbox": map[string]any{"id": "sb_build", "name": "build", "state": "ready", "hydrated": true},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sb_build/files/upload-url":
+				var body struct {
+					Path string `json:"path"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				tok := fmt.Sprintf("u%d", len(uploads)+1)
+				uploads[tok] = body.Path
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":     true,
+					"type":   "file.upload_url",
+					"url":    srv.URL + "/uploads/" + tok,
+					"method": "PUT",
+					"path":   body.Path,
+				})
+			case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/uploads/"):
+				tok := strings.TrimPrefix(r.URL.Path, "/uploads/")
+				raw, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				if path, ok := uploads[tok]; ok {
+					uploaded[path] = raw
+				}
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sb_build/commands":
+				var body struct {
+					Command  string `json:"command"`
+					Detached bool   `json:"detached"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if !body.Detached {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				cmds = append(cmds, body.Command)
+				exitCode := 0
+				if failScrub {
+					for path, raw := range uploaded {
+						if strings.Contains(body.Command, path) && strings.Contains(string(raw), "/var/lib/tailscale") {
+							exitCode = 1
+							break
+						}
+					}
+				}
+				nextPID++
+				pid := nextPID
+				exitCodes[pid] = exitCode
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "processId": pid})
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/sandboxes/sb_build/commands/") && strings.HasSuffix(r.URL.Path, "/stream"):
+				rawPID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/sandboxes/sb_build/commands/"), "/stream")
+				pid, _ := strconv.Atoi(rawPID)
+				mu.Lock()
+				exitCode := exitCodes[pid]
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				_, _ = fmt.Fprintf(w, "{\"type\":\"attached\",\"processId\":%d}\n{\"type\":\"exit\",\"status\":\"exited\",\"exitCode\":%d}\n", pid, exitCode)
+			case r.Method == http.MethodPost && r.URL.Path == "/saved-snapshots":
+				var body struct {
+					SandboxID string `json:"sandboxId"`
+					Name      string `json:"name"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				savedName = body.Name
+				mu.Unlock()
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status":   "saving",
+					"snapshot": map[string]any{"name": body.Name, "status": "saving"},
+				})
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/saved-snapshots/"):
+				name := strings.TrimPrefix(r.URL.Path, "/saved-snapshots/")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"snapshot": map[string]any{"name": name, "status": "ready"},
+				})
+			case r.Method == http.MethodDelete && r.URL.Path == "/sandboxes/sb_build":
+				mu.Lock()
+				destroyed = true
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"operation": map[string]any{"id": "del_1", "status": "completed"}})
+			case r.Method == http.MethodGet && r.URL.Path == "/deletion-operations/del_1":
+				_ = json.NewEncoder(w).Encode(map[string]any{"operation": map[string]any{"id": "del_1", "status": "completed"}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		p, err := boat.New(boat.Config{TTL: time.Hour, StateDir: filepath.Join(dir, "state")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Base = srv.URL
+		p.Client = srv.Client()
+		p.Token = func() (string, error) { return "boat_test", nil }
+		p.After = func(time.Duration) <-chan time.Time {
+			ch := make(chan time.Time, 1)
+			ch <- time.Now()
+			return ch
+		}
+
+		var out bytes.Buffer
+		runErr := buildBoatSnapshot(t.Context(), cfg, p, "lean", helperFile, &out, io.Discard)
+		mu.Lock()
+		gotFrom, gotCmds, gotSaved, gotDestroyed := createFrom, slices.Clone(cmds), savedName, destroyed
+		mu.Unlock()
+		if gotFrom != "" {
+			t.Errorf("CreateFresh sent from=%q, want empty", gotFrom)
+		}
+		return gotCmds, gotSaved, gotDestroyed, out.String(), runErr
+	}
+
+	cmds, saved, destroyed, stdout, err := runCase(t, false)
+	if err != nil {
+		t.Fatalf("buildBoatSnapshot = %v", err)
+	}
+	if saved != wantSnapshot || strings.TrimSpace(stdout) != wantSnapshot {
+		t.Errorf("saved=%q stdout=%q, want %q", saved, stdout, wantSnapshot)
+	}
+	if !destroyed {
+		t.Error("build sandbox was not destroyed after saving snapshot")
+	}
+	joined := strings.Join(cmds, "\n")
+	for _, want := range []string{
+		"bash -s packages",
+		"bash -s tools",
+		"/usr/local/bin/cc-remote-start",
+		"plugins.sh.tmp",
+		"plugins.sh install",
+		"plugins.sh natives",
+		"/opt/cc-remote/tools/claude-2.1.1/claude",
+		"$HOME/.local/bin/cc-remote.tmp",
+		`bash -s home "$HOME"`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("build commands lacked %q:\n%s", want, joined)
+		}
+	}
+
+	_, failedSaved, failedDestroyed, _, err := runCase(t, true)
+	if err == nil || !strings.Contains(err.Error(), "scrub snapshot") {
+		t.Fatalf("scrub failure = %v, want scrub error", err)
+	}
+	if failedSaved != "" {
+		t.Errorf("scrub failure still saved snapshot %q", failedSaved)
+	}
+	if !failedDestroyed {
+		t.Error("scrub failure did not destroy build sandbox")
 	}
 }

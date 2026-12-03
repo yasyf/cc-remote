@@ -24,6 +24,7 @@ import (
 	"github.com/yasyf/cc-remote/internal/frontends/orca"
 	"github.com/yasyf/cc-remote/internal/images"
 	"github.com/yasyf/cc-remote/internal/providers"
+	"github.com/yasyf/cc-remote/internal/providers/boat"
 	"github.com/yasyf/cc-remote/internal/providers/providertest"
 	"github.com/yasyf/cc-remote/internal/providers/sprites"
 	"github.com/yasyf/cc-remote/internal/state"
@@ -1659,8 +1660,11 @@ func TestFailureKeepsOnlyErrorMetadata(t *testing.T) {
 }
 
 func TestWarmRefusesWhatThePoolCannotKeep(t *testing.T) {
-	if err := warmable(&workspace.Session{Kind: "namespace"}); err == nil || err.Error() != "the warm pool keeps only sprites workspaces, not namespace ones" {
+	if err := warmable(&workspace.Session{Kind: "namespace"}); err == nil || err.Error() != "the warm pool keeps only sprites and boat workspaces, not namespace ones" {
 		t.Errorf("namespace = %v", err)
+	}
+	if err := warmable(&workspace.Session{Kind: "boat"}); err != nil {
+		t.Errorf("boat = %v, want nil", err)
 	}
 	fakeRemote(t)
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
@@ -1695,5 +1699,72 @@ func TestWarmRefusesWhatThePoolCannotKeep(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(os.Getenv("XDG_STATE_HOME"), "cc-remote", "pool")); !os.IsNotExist(err) {
 		t.Errorf("a refusal wrote pool state: %v", err)
+	}
+}
+
+func TestBoatPoolFillSuspendsSpares(t *testing.T) {
+	dir := t.TempDir()
+	invPath := filepath.Join(dir, "inventory.yaml")
+	if err := os.WriteFile(invPath, []byte("version: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inv, err := images.Load(invPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scripts, err := images.Render(inv, "lean")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := images.SnapshotName("lean", scripts.Fingerprint())
+	cfgPath := filepath.Join(dir, "config.yaml")
+	body := "repository: https://github.com/example/app\n" +
+		"ref: main\n" +
+		"provider: boat\n" +
+		"profile: lean\n" +
+		"state_dir: " + filepath.Join(dir, "state") + "\n" +
+		"providers:\n  boat: {}\n" +
+		"workspace_dirs:\n  boat: /home/user\n" +
+		"orca:\n  pool: { ready: 1 }\n" +
+		"profiles:\n  lean:\n    checkout: shallow\n    machine:\n      boat: { image: " + snapshot + ", size: large }\n" +
+		"inventory: ./inventory.yaml\n"
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &providertest.Fake{
+		Facts: providers.Traits{
+			TailnetMode: providers.TailnetKernel,
+			Supervisor:  providers.SupervisorSystemd,
+			Platform:    "linux/amd64",
+		},
+	}
+	session, err := workspace.Open(cfg, fake, boat.Name, "lean", platform(fake.Traits()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.Log = slog.New(slog.DiscardHandler)
+	session.Stderr = io.Discard
+	session.Token = func(context.Context) (string, error) { return workspacetest.Token, nil }
+	fill, err := openPool(session).fill(t.Context())
+	if err != nil {
+		t.Fatalf("fill = %v", err)
+	}
+	if len(fill.Created) != 1 {
+		t.Fatalf("fill.Created = %v, want 1 spare", fill.Created)
+	}
+	record, err := session.Recorded(fill.Created[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	machine, err := fake.Get(t.Context(), record.Machine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if machine.State != providers.StateSuspended {
+		t.Errorf("boat spare state = %s, want %s", machine.State, providers.StateSuspended)
 	}
 }

@@ -6,13 +6,16 @@
 [![License: PolyForm-Noncommercial-1.0.0](https://img.shields.io/badge/License-PolyForm--Noncommercial--1.0.0-blue.svg)](https://github.com/yasyf/cc-remote/blob/main/LICENSE)
 
 cc-remote creates and manages remote workspaces where Claude Code and Codex run
-against a repository checkout. Sprites and Namespace supply the machines; Orca
-is the desktop frontend. Configuration selects the tools, plugins, checkout,
+against a repository checkout. Boat, Sprites, and Namespace supply the machines;
+Orca is the desktop frontend. Configuration selects the tools, plugins, checkout,
 provider, and optional project setup commands.
 
-Use Sprites over SSH for agent work. Prepare the tools and plugins, then fetch a
-shallow checkout at the requested commit. Install project dependencies when the
-task needs them. Opt into a separate Namespace profile for a full platform.
+Use Boat over SSH by default for agent work (with Sprites and Namespace also
+supported). Bake a Boat saved snapshot from the tool inventory, or prepare tools
+and plugins in place on a Sprite, then fetch a shallow checkout at the requested
+commit. Install project dependencies when the task needs them. Opt into a
+separate Namespace profile for a full platform. On Boat, `cc-remote prompt` can
+also send prompts directly to the sandbox's native agent server.
 
 Tool preparation targets Linux. The Orca composer flow has source
 and offline test coverage; its UI test and live personal-tailnet enrollment are

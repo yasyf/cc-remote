@@ -90,7 +90,7 @@ func TestExampleConfigLoadsWithDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Provider != "sprites" || cfg.Profile != "lean" || cfg.Ref != "main" {
+	if cfg.Provider != "boat" || cfg.Profile != "lean" || cfg.Ref != "main" {
 		t.Errorf("defaults = %s/%s@%s", cfg.Provider, cfg.Profile, cfg.Ref)
 	}
 	if cfg.Profiles["lean"].Checkout != Shallow || cfg.Profiles["full"].Checkout != Full {
