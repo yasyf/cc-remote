@@ -124,3 +124,51 @@ func TestALimitOnAWokenMachineCapsItAgainAndLeavesItsBootServiceRunning(t *testi
 		t.Errorf("the second limit ran %q, want the existing boot service's 409 counted as created once its get matched, and the service started again", services[2:])
 	}
 }
+
+func TestLimitMemorySystemdWritesDropInAndAppliesRuntimeLimits(t *testing.T) {
+	dir := t.TempDir()
+	sliceDir := filepath.Join(dir, "user.slice.d")
+	bin := filepath.Join(dir, "bin")
+	callsFile := filepath.Join(dir, "systemctl.log")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	systemctl := "#!/bin/sh\necho \"$@\" >> " + callsFile + "\n"
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte(systemctl), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := strings.Replace(limitMemorySystemd, "dir=/etc/systemd/system/user.slice.d\n", "dir="+sliceDir+"\n", 1)
+	env := append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+	err := Scripts{}.LimitMemorySystemd(context.Background(), func(_ context.Context, argv []string, _ io.Reader) error {
+		if want := []string{"sudo", "bash", "-s", "8192", "4096"}; !slices.Equal(argv, want) {
+			t.Errorf("ran %q, want %q", argv, want)
+		}
+		cmd := exec.Command("bash", "-s", "8192", "4096")
+		cmd.Stdin, cmd.Env = strings.NewReader(script), env
+		var out bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("limitMemorySystemd failed: %v: %s", err, out.String())
+		}
+		return nil
+	}, 8192, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf, err := os.ReadFile(filepath.Join(sliceDir, "cc-remote-memory.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantConf := "[Slice]\nMemoryHigh=4096\nMemoryMax=8192\n"
+	if string(conf) != wantConf {
+		t.Errorf("drop-in = %q, want %q", conf, wantConf)
+	}
+	calls := lines(t, callsFile)
+	wantCalls := []string{
+		"daemon-reload",
+		"set-property --runtime user.slice MemoryHigh=4096 MemoryMax=8192",
+	}
+	if !slices.Equal(calls, wantCalls) {
+		t.Errorf("systemctl calls = %q, want %q", calls, wantCalls)
+	}
+}

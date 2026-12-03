@@ -721,7 +721,14 @@ func (s *Session) limitMemory(ctx context.Context, machine string) error {
 		return nil
 	}
 	return s.timed(ctx, laneMain, "memory.limit", machine, func(ctx context.Context) error {
-		return s.Scripts.LimitMemory(ctx, s.exec(machine), traits.MemoryMax, traits.MemoryHigh)
+		switch traits.Supervisor {
+		case providers.SupervisorSpriteEnv:
+			return s.Scripts.LimitMemory(ctx, s.exec(machine), traits.MemoryMax, traits.MemoryHigh)
+		case providers.SupervisorSystemd:
+			return s.Scripts.LimitMemorySystemd(ctx, s.exec(machine), traits.MemoryMax, traits.MemoryHigh)
+		default:
+			return fmt.Errorf("limit memory: unsupported supervisor %q", traits.Supervisor)
+		}
 	})
 }
 

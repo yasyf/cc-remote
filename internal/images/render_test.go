@@ -794,6 +794,7 @@ go_caches() {
     return
   fi
   if command -v sprite-env > /dev/null; then
+    mkdir -p "$root_cache_dir" 2> /dev/null || sudo -n install -d -m 1777 "$root_cache_dir"
     mkdir -p "$root_cache_dir/go-mod" "$HOME/.cache/go-build" "$HOME/.cache/go-tmp"
     go env -w GOMODCACHE="$root_cache_dir/go-mod" GOCACHE="$HOME/.cache/go-build" GOTMPDIR="$HOME/.cache/go-tmp"
     return
@@ -804,6 +805,7 @@ go_caches() {
 
 mise_data() {
   if command -v sprite-env > /dev/null && [ ! -d "$HOME/.local/share/mise" ]; then
+    mkdir -p "$root_cache_dir" 2> /dev/null || sudo -n install -d -m 1777 "$root_cache_dir"
     mkdir -p "$root_cache_dir/mise" "$HOME/.local/share"
     ln -sfnT "$root_cache_dir/mise" "$HOME/.local/share/mise"
   fi
@@ -870,7 +872,7 @@ mise_data() {
 					"      deb) apt-get install -y -qq \"$download\" > /dev/null ;;\n", "      deb) deb_artifacts+=(\"$download\") ;;\n",
 					"download=\"$tmp_dir/codex-runtime.tar.xz\" plugin\n", "download=\"$tmp_dir/codex-runtime.tar.xz\" staging=\"$tmp_dir/codex-runtime\" plugin\n",
 					"    rm -rf \"$codex_runtime_root\"\n    mkdir -p \"$(dirname \"$codex_runtime_root\")\"\n    tar -xJf \"$download\" -C \"$(dirname \"$codex_runtime_root\")\"\n    rm -f \"$download\"\n", "    mkdir \"$staging\"\n    tar -xJf \"$download\" -C \"$staging\"\n    rm -rf \"$codex_runtime_root\"\n    mkdir -p \"$(dirname \"$codex_runtime_root\")\"\n    mv \"$staging/$(basename \"$codex_runtime_root\")\" \"$codex_runtime_root\"\n    rm -rf \"$staging\" \"$download\"\n",
-					"system_bin_dir=/usr/local/bin\n", "system_bin_dir=/usr/local/bin\nroot_cache_dir=/var/tmp/cc-remote\n",
+					"system_bin_dir=/usr/local/bin\n", "system_bin_dir=/usr/local/bin\nroot_cache_dir=/var/lib/cc-remote/cache\n",
 					"\nclaude_env() {\n", "\n"+goCaches+"\n\nclaude_env() {\n",
 					"\nrecorded_source() {\n", "\n"+localizePlugins+"\n\nrecorded_source() {\n",
 					"  mkdir -p \"$bin_dir\"\n", "  mkdir -p \"$bin_dir\"\n  go_caches\n  mise_data\n",

@@ -15,7 +15,8 @@ const runningStatus = `{"BackendState":"Running","TUN":true,"Self":{"ID":"nNODE"
 var (
 	sprites   = Daemon{Mode: Kernel, Supervisor: SpriteEnv}
 	namespace = Daemon{Mode: Userspace, Supervisor: Setsid}
-	daemons   = []Daemon{sprites, namespace}
+	boat      = Daemon{Mode: Kernel, Supervisor: Systemd}
+	daemons   = []Daemon{sprites, namespace, boat}
 )
 
 func TestParseStatusReadsTheNodeIdentityAndMode(t *testing.T) {
@@ -167,6 +168,26 @@ func TestUserspaceModeRunsTailscaledUnprivilegedUnderSetsid(t *testing.T) {
 	}
 	if !strings.Contains(script, " up ") || !strings.Contains(script, "--accept-dns=false") {
 		t.Errorf("enrollment lets an unprivileged daemon rewrite the OS resolver:\n%s", script)
+	}
+}
+
+func TestKernelModeRunsTailscaledUnderSystemd(t *testing.T) {
+	script := boat.EnrollScript("ws-1")
+	for _, want := range []string{
+		"/etc/systemd/system/cc-remote-tailscaled.service",
+		"ExecStart=" + launcherPath,
+		"sudo -n systemctl daemon-reload",
+		"sudo -n systemctl enable --now cc-remote-tailscaled.service",
+		"sudo -n tailscale --socket=/run/tailscale/tailscaled.sock up ",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("systemd enrollment lacks %q:\n%s", want, script)
+		}
+	}
+	for _, forbid := range []string{"sprite-env", "setsid", "accept-dns"} {
+		if strings.Contains(script, forbid) {
+			t.Errorf("systemd enrollment carries %q:\n%s", forbid, script)
+		}
 	}
 }
 

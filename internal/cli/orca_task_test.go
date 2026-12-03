@@ -1301,7 +1301,7 @@ func TestExistingPrepareContinuesTheRecordedTaskOnItsRetainedCheckout(t *testing
 	w.free("task-a")
 	w.refusedWithoutEffects(func(runner orca.Runner) error {
 		return w.prepare(t.Context(), w.contender(), runner, io.Discard, "task-a", true)
-	}, "continuing it restarts the machine's Orca runtime, which only a sprite-env service does")
+	}, "continuing it restarts the machine's Orca runtime, which only a sprite-env or systemd service does")
 	if err := os.WriteFile(filepath.Join(w.root, "README"), []byte("work in progress\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -137,6 +137,20 @@ create_sprite_service ` + MemoryService + ` --cmd sudo --args "-n,sh,-c,$boot &&
 sprite-env services restart ` + MemoryService + ` > /dev/null
 `
 
+const limitMemorySystemd = `set -euo pipefail
+limit="$1"
+high="$2"
+dir=/etc/systemd/system/user.slice.d
+install -d -m 0755 "$dir"
+cat > "$dir/cc-remote-memory.conf" <<UNIT
+[Slice]
+MemoryHigh=$high
+MemoryMax=$limit
+UNIT
+systemctl daemon-reload
+systemctl set-property --runtime user.slice "MemoryHigh=$high" "MemoryMax=$limit"
+`
+
 const rebindLocalDisk = `if [ -x ` + localDiskBoot + ` ]; then
   sudo -n ` + localDiskBoot + `
   sprite-env services start ` + LocalDiskService + ` --duration 1ms
@@ -468,6 +482,13 @@ func (s Scripts) MoveToLocalDisk(ctx context.Context, exec Exec, disk string, re
 func (s Scripts) LimitMemory(ctx context.Context, exec Exec, limit, high int64) error {
 	// sudo's secure_path drops /.sprite/bin, where the script finds sprite-env.
 	if err := exec(ctx, []string{"sudo", "--preserve-env=PATH", "bash", "-s", strconv.FormatInt(limit, 10), strconv.FormatInt(high, 10)}, strings.NewReader(limitMemory)); err != nil {
+		return fmt.Errorf("limit the machine's memory to %d bytes: %w", limit, err)
+	}
+	return nil
+}
+
+func (s Scripts) LimitMemorySystemd(ctx context.Context, exec Exec, limit, high int64) error {
+	if err := exec(ctx, []string{"sudo", "bash", "-s", strconv.FormatInt(limit, 10), strconv.FormatInt(high, 10)}, strings.NewReader(limitMemorySystemd)); err != nil {
 		return fmt.Errorf("limit the machine's memory to %d bytes: %w", limit, err)
 	}
 	return nil

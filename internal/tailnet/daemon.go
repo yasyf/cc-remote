@@ -28,6 +28,7 @@ type Supervisor string
 const (
 	SpriteEnv Supervisor = "sprite-env"
 	Setsid    Supervisor = "setsid"
+	Systemd   Supervisor = "systemd"
 )
 
 type Daemon struct {
@@ -102,6 +103,25 @@ func (d Daemon) start() string {
 		return remote.CreateServiceFunc("sprite-env") + "\n" + `create_sprite_service tailscaled --cmd "` + launcherPath + `" --duration 1ms --no-stream >&2`
 	case Setsid:
 		return `nohup setsid "` + launcherPath + `" >> "` + logPath + `" 2>&1 < /dev/null &`
+	case Systemd:
+		return strings.Join([]string{
+			`sudo -n tee /etc/systemd/system/cc-remote-tailscaled.service > /dev/null <<UNIT`,
+			"[Unit]",
+			"Description=cc-remote tailscaled",
+			"After=network-online.target",
+			"Wants=network-online.target",
+			"[Service]",
+			"Type=simple",
+			"Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+			"ExecStart=" + launcherPath,
+			"Restart=on-failure",
+			"RestartSec=2",
+			"[Install]",
+			"WantedBy=multi-user.target",
+			"UNIT",
+			"sudo -n systemctl daemon-reload",
+			"sudo -n systemctl enable --now cc-remote-tailscaled.service >&2",
+		}, "\n")
 	}
 	panic("unknown tailnet supervisor " + string(d.Supervisor))
 }
