@@ -68,7 +68,7 @@ func TestOnlyThePayloadAndPackagesDigestsMoveTheStamp(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r, err := render(cfg, "lean", config.Machine{Payload: tt.payload}, tt.payload != nil, "")
+			r, err := render(cfg, "sprites", "lean", config.Machine{Payload: tt.payload}, tt.payload != nil, "")
 			if err != nil {
 				t.Fatal(err)
 			}
