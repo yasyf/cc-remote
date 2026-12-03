@@ -79,6 +79,19 @@ func runPrompt(ctx context.Context, provider providers.Provider, machine string,
 	}
 	var wrote bool
 	var lastByte byte
+	printed := map[string]int{}
+	printedEvents := map[string]bool{}
+	writeText := func(s string) error {
+		if s == "" {
+			return nil
+		}
+		if _, err := io.WriteString(out, s); err != nil {
+			return err
+		}
+		wrote = true
+		lastByte = s[len(s)-1]
+		return nil
+	}
 	err = boatProvider.StreamPrompt(ctx, machine, resp.PromptID, func(frame boat.PromptFrame) error {
 		if asJSON {
 			if _, err := out.Write(frame.Raw); err != nil {
@@ -87,12 +100,46 @@ func runPrompt(ctx context.Context, provider providers.Provider, machine string,
 			_, err := out.Write([]byte("\n"))
 			return err
 		}
-		if frame.Type == "text_delta" && frame.Text != "" {
-			if _, err := io.WriteString(out, frame.Text); err != nil {
+		switch frame.Type {
+		case "text_delta":
+			if frame.Text == "" {
+				return nil
+			}
+			if frame.MessageID == "" {
+				return writeText(frame.Text)
+			}
+			runes := []rune(frame.Text)
+			have := printed[frame.MessageID]
+			skip := max(0, have-frame.Offset)
+			if skip >= len(runes) {
+				return nil
+			}
+			if err := writeText(string(runes[skip:])); err != nil {
 				return err
 			}
-			wrote = true
-			lastByte = frame.Text[len(frame.Text)-1]
+			printed[frame.MessageID] = frame.Offset + len(runes)
+		case "event":
+			if frame.Event == nil || frame.Event.Data.Content == "" {
+				return nil
+			}
+			if frame.Event.Type != "" && frame.Event.Type != "response" {
+				return nil
+			}
+			if frame.Event.ID != "" && printedEvents[frame.Event.ID] {
+				return nil
+			}
+			if allStreamed(frame.StreamedMessageIDs, printed) {
+				if frame.Event.ID != "" {
+					printedEvents[frame.Event.ID] = true
+				}
+				return nil
+			}
+			if err := writeText(frame.Event.Data.Content); err != nil {
+				return err
+			}
+			if frame.Event.ID != "" {
+				printedEvents[frame.Event.ID] = true
+			}
 		}
 		return nil
 	})
@@ -103,4 +150,16 @@ func runPrompt(ctx context.Context, provider providers.Provider, machine string,
 		_, err = io.WriteString(out, "\n")
 	}
 	return err
+}
+
+func allStreamed(ids []string, printed map[string]int) bool {
+	if len(ids) == 0 {
+		return false
+	}
+	for _, id := range ids {
+		if printed[id] == 0 {
+			return false
+		}
+	}
+	return true
 }

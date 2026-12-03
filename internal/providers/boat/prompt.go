@@ -28,17 +28,41 @@ type PromptResponse struct {
 	ConversationID string `json:"conversationId"`
 }
 
-type PromptFrame struct {
+type PromptRun struct {
+	ID             string `json:"id"`
+	PromptID       string `json:"promptId"`
+	SandboxID      string `json:"sandboxId"`
+	Status         string `json:"status"`
+	Done           bool   `json:"done"`
+	ConversationID string `json:"conversationId,omitempty"`
+}
+
+type PromptEvent struct {
+	ID             string          `json:"id,omitempty"`
 	Type           string          `json:"type"`
 	ConversationID string          `json:"conversationId,omitempty"`
-	PromptID       string          `json:"promptId,omitempty"`
-	MessageID      string          `json:"messageId,omitempty"`
-	Offset         int             `json:"offset,omitempty"`
-	Text           string          `json:"text,omitempty"`
-	Cursor         string          `json:"cursor,omitempty"`
-	Error          string          `json:"error,omitempty"`
-	Message        string          `json:"message,omitempty"`
-	Raw            json.RawMessage `json:"-"`
+	Data           PromptEventData `json:"data"`
+}
+
+type PromptEventData struct {
+	Content string `json:"content,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+type PromptFrame struct {
+	Type               string          `json:"type"`
+	ConversationID     string          `json:"conversationId,omitempty"`
+	PromptID           string          `json:"promptId,omitempty"`
+	MessageID          string          `json:"messageId,omitempty"`
+	Offset             int             `json:"offset,omitempty"`
+	Text               string          `json:"text,omitempty"`
+	Event              *PromptEvent    `json:"event,omitempty"`
+	StreamedMessageIDs []string        `json:"streamedMessageIds,omitempty"`
+	PromptRun          *PromptRun      `json:"promptRun,omitempty"`
+	Cursor             string          `json:"cursor,omitempty"`
+	Error              string          `json:"error,omitempty"`
+	Message            string          `json:"message,omitempty"`
+	Raw                json.RawMessage `json:"-"`
 }
 
 func (p *Provider) Prompt(ctx context.Context, id string, req PromptRequest) (PromptResponse, error) {
@@ -70,7 +94,7 @@ func (p *Provider) StreamPrompt(ctx context.Context, id, promptID string, onFram
 		if err != nil {
 			return mapSandboxNotFound(id, "events stream", err)
 		}
-		done, progressed, streamErr := readPromptStream(resp.Body, &cursor, onFrame)
+		done, progressed, streamErr := readPromptStream(resp.Body, promptID, &cursor, onFrame)
 		_ = resp.Body.Close()
 		if done {
 			return streamErr
@@ -95,7 +119,7 @@ func (p *Provider) StreamPrompt(ctx context.Context, id, promptID string, onFram
 	}
 }
 
-func readPromptStream(body io.Reader, cursor *string, onFrame func(PromptFrame) error) (bool, bool, error) {
+func readPromptStream(body io.Reader, promptID string, cursor *string, onFrame func(PromptFrame) error) (bool, bool, error) {
 	reader := bufio.NewReader(body)
 	progressed := false
 	for {
@@ -104,7 +128,7 @@ func readPromptStream(body io.Reader, cursor *string, onFrame func(PromptFrame) 
 		if len(trimmed) > 0 {
 			var frame PromptFrame
 			if err := json.Unmarshal(trimmed, &frame); err != nil {
-				if errors.Is(readErr, io.ErrUnexpectedEOF) {
+				if readErr != nil {
 					return false, progressed, nil
 				}
 				return false, progressed, fmt.Errorf("decode boat prompt frame: %w", err)
@@ -117,7 +141,13 @@ func readPromptStream(body io.Reader, cursor *string, onFrame func(PromptFrame) 
 			case "reconnect":
 				return false, true, nil
 			case "done":
-				return true, true, onFrame(frame)
+				if err := onFrame(frame); err != nil {
+					return true, true, err
+				}
+				if frame.PromptRun != nil && (frame.PromptRun.Status == "failed" || frame.PromptRun.Status == "interrupted") {
+					return true, true, fmt.Errorf("boat prompt %s ended with status %s", promptID, frame.PromptRun.Status)
+				}
+				return true, true, nil
 			case "error":
 				return true, progressed, fmt.Errorf("boat prompt stream error (%s): %s", frame.Error, frame.Message)
 			default:

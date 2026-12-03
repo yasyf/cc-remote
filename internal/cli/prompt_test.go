@@ -139,3 +139,99 @@ func TestPromptRefusesNonBoatProviders(t *testing.T) {
 		t.Errorf("CLI prompt on sprites = %v, want sprites refusal", err)
 	}
 }
+
+func TestPromptDeduplicatesReplayedDeltasAndPrintsUnstreamedEvents(t *testing.T) {
+	var mu sync.Mutex
+	streamCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sb_1/prompt":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{"promptId": "pr_1", "conversationId": "conv_1"})
+		case r.Method == http.MethodGet && r.URL.Path == "/sandboxes/sb_1/events/stream":
+			mu.Lock()
+			streamCalls++
+			call := streamCalls
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			if call == 1 {
+				_, _ = fmt.Fprintln(w, `{"type":"text_delta","messageId":"m1","offset":0,"text":"héllo","cursor":"c1"}`)
+				return
+			}
+			_, _ = fmt.Fprintln(w, `{"type":"text_delta","messageId":"m1","offset":0,"text":"héllo world"}`)
+			_, _ = fmt.Fprintln(w, `{"type":"text_delta","messageId":"m1","offset":0,"text":"héllo world"}`)
+			_, _ = fmt.Fprintln(w, `{"type":"text_delta","messageId":"m1","offset":8,"text":"rld!"}`)
+			_, _ = fmt.Fprintln(w, `{"type":"event","event":{"id":"ev1","type":"response","data":{"content":"héllo world!"}},"streamedMessageIds":["m1"],"cursor":"c2"}`)
+			_, _ = fmt.Fprintln(w, `{"type":"event","event":{"id":"ev2","type":"response","data":{"content":"\nfrom event"}},"cursor":"c3"}`)
+			_, _ = fmt.Fprintln(w, `{"type":"event","event":{"id":"ev2","type":"response","data":{"content":"\nfrom event"}},"cursor":"c4"}`)
+			_, _ = fmt.Fprintln(w, `{"type":"event","event":{"id":"ev3","type":"prompt","data":{"content":"ignored"}},"cursor":"c5"}`)
+			_, _ = fmt.Fprintln(w, `{"type":"done","cursor":"c6","promptRun":{"id":"pr_1","promptId":"pr_1","sandboxId":"sb_1","status":"finished","done":true}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p, err := boat.New(boat.Config{TTL: time.Hour, StateDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Base = srv.URL
+	p.Client = srv.Client()
+	p.Token = func() (string, error) { return "boat_test", nil }
+	p.After = func(time.Duration) <-chan time.Time {
+		ch := make(chan time.Time, 1)
+		ch <- time.Now()
+		return ch
+	}
+
+	var out bytes.Buffer
+	if err := runPrompt(t.Context(), p, "sb_1", boat.PromptRequest{Prompt: "hi", New: true}, false, &out, io.Discard); err != nil {
+		t.Fatalf("runPrompt = %v", err)
+	}
+	if want := "héllo world!\nfrom event\n"; out.String() != want {
+		t.Errorf("stdout = %q, want %q", out.String(), want)
+	}
+}
+
+func TestPromptReturnsErrorOnFailedOrInterruptedPromptRun(t *testing.T) {
+	for _, status := range []string{"failed", "interrupted"} {
+		for _, asJSON := range []bool{false, true} {
+			name := fmt.Sprintf("%s/json=%t", status, asJSON)
+			t.Run(name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sb_1/prompt":
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusAccepted)
+						_ = json.NewEncoder(w).Encode(map[string]any{"promptId": "pr_fail", "conversationId": "conv_1"})
+					case r.Method == http.MethodGet && r.URL.Path == "/sandboxes/sb_1/events/stream":
+						w.Header().Set("Content-Type", "application/x-ndjson")
+						_, _ = fmt.Fprintf(w, "{\"type\":\"done\",\"cursor\":\"c1\",\"promptRun\":{\"id\":\"pr_fail\",\"promptId\":\"pr_fail\",\"sandboxId\":\"sb_1\",\"status\":%q,\"done\":true}}\n", status)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				p, err := boat.New(boat.Config{TTL: time.Hour, StateDir: t.TempDir()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.Base = srv.URL
+				p.Client = srv.Client()
+				p.Token = func() (string, error) { return "boat_test", nil }
+
+				var out bytes.Buffer
+				err = runPrompt(t.Context(), p, "sb_1", boat.PromptRequest{Prompt: "hi", New: true}, asJSON, &out, io.Discard)
+				if err == nil || !strings.Contains(err.Error(), status) {
+					t.Fatalf("runPrompt(%s) = %v, want error naming %q", name, err, status)
+				}
+				if asJSON && !strings.Contains(out.String(), status) {
+					t.Errorf("json output = %q, want terminal done frame containing %q", out.String(), status)
+				}
+			})
+		}
+	}
+}

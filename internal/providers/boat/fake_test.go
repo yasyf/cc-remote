@@ -103,6 +103,7 @@ type fakeServer struct {
 	reconnectOnce     bool
 	reconnected       bool
 	prompt409         bool
+	promptStatus      string
 	sshListener       net.Listener
 	sshSandboxID      string
 	uploadDir         string
@@ -907,6 +908,10 @@ func (f *fakeServer) handlePrompt(w http.ResponseWriter, r *http.Request, id str
 	if convID == "" {
 		convID = "conv_1"
 	}
+	status := f.promptStatus
+	if status == "" {
+		status = "finished"
+	}
 	pr := &fakePrompt{
 		id:     "prm_1",
 		convID: convID,
@@ -915,7 +920,7 @@ func (f *fakeServer) handlePrompt(w http.ResponseWriter, r *http.Request, id str
 			{"type": "text_delta", "promptId": "prm_1", "text": "hello ", "cursor": "c1"},
 			{"type": "event", "promptId": "prm_1", "cursor": "c2"},
 			{"type": "text_delta", "promptId": "prm_1", "text": "world", "cursor": "c3"},
-			{"type": "done", "promptId": "prm_1", "cursor": "c4"},
+			{"type": "done", "promptId": "prm_1", "cursor": "c4", "promptRun": map[string]any{"id": "prm_1", "promptId": "prm_1", "sandboxId": id, "status": status, "done": true}},
 		},
 	}
 	f.prompts[id][pr.id] = pr
@@ -1613,5 +1618,36 @@ func TestCreateReadinessFailureReturnsAllocatedID(t *testing.T) {
 	})
 	if !errors.Is(err, allocErr) || machine.ID == "" {
 		t.Fatalf("Create(alloc fail) = (%+v, %v); want non-empty ID with %v", machine, err, allocErr)
+	}
+}
+
+func TestPromptReturnsErrorOnFailedAndInterruptedStatus(t *testing.T) {
+	for _, status := range []string{"failed", "interrupted"} {
+		t.Run(status, func(t *testing.T) {
+			f := newFakeServer(t)
+			f.promptStatus = status
+			p, _ := f.provider(t)
+			machine, err := p.Create(t.Context(), providers.Spec{Name: "alpha", Image: "cc-remote-lean-0123456789abcdef", Size: "large"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := p.Prompt(t.Context(), machine.ID, boat.PromptRequest{Prompt: "say hi", Provider: "claude"})
+			if err != nil {
+				t.Fatalf("Prompt = %v", err)
+			}
+			var gotStatus string
+			err = p.StreamPrompt(t.Context(), machine.ID, resp.PromptID, func(frame boat.PromptFrame) error {
+				if frame.Type == "done" && frame.PromptRun != nil {
+					gotStatus = frame.PromptRun.Status
+				}
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), status) {
+				t.Fatalf("StreamPrompt(%s) = %v, want error naming %q", status, err, status)
+			}
+			if gotStatus != status {
+				t.Errorf("done frame status = %q, want %q", gotStatus, status)
+			}
+		})
 	}
 }
