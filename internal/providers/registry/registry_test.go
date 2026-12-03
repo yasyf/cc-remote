@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/yasyf/cc-remote/internal/providers"
+	"github.com/yasyf/cc-remote/internal/providers/boat"
 	"github.com/yasyf/cc-remote/internal/providers/namespace"
 	"github.com/yasyf/cc-remote/internal/providers/registry"
 	"github.com/yasyf/cc-remote/internal/providers/sprites"
@@ -95,6 +96,32 @@ func TestNewNamespace(t *testing.T) {
 	}
 }
 
+func TestNewBoat(t *testing.T) {
+	h := host(t)
+	provider, err := registry.New(boat.Name, h, func(any) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := provider.(*boat.Provider).Config
+	if got.TTL != boat.DefaultTTL || got.StateDir != h.StateDir {
+		t.Errorf("config = %+v, want default ttl %s and host state dir", got, boat.DefaultTTL)
+	}
+	wantTraits := providers.Traits{
+		TailnetMode:     providers.TailnetKernel,
+		Supervisor:      providers.SupervisorSystemd,
+		Platform:        "linux/amd64",
+		GoBuildJobs:     6,
+		CargoBuildJobs:  4,
+		GoMemoryLimit:   4 << 30,
+		BuildCacheFloor: 3 << 30,
+		MemoryMax:       15 << 30,
+		MemoryHigh:      14 << 30,
+	}
+	if traits := provider.Traits(); !reflect.DeepEqual(traits, wantTraits) {
+		t.Errorf("Traits() = %+v, want %+v", traits, wantTraits)
+	}
+}
+
 func TestNewRejects(t *testing.T) {
 	h := host(t)
 	malformed := errors.New("field orgg not found")
@@ -104,9 +131,13 @@ func TestNewRejects(t *testing.T) {
 		section func(any) error
 		want    string
 	}{
-		{"unknown kind", "fly", spritesSection(""), `unknown provider kind "fly"; want sprites or namespace`},
+		{"unknown kind", "fly", spritesSection(""), `unknown provider kind "fly"; want sprites, namespace, or boat`},
 		{"malformed section", sprites.Name, func(any) error { return malformed }, "providers.sprites: field orgg not found"},
 		{"sprites without an org", sprites.Name, func(any) error { return nil }, "providers.sprites: sprites needs an org; set it in the sprites config"},
+		{"boat with zero ttl", boat.Name, func(into any) error {
+			into.(*boat.Config).TTL = 0
+			return nil
+		}, "providers.boat: boat ttl 0s must be between 1s and 720h0m0s"},
 		{"namespace without timeouts", namespace.Name, func(into any) error {
 			if err := namespaceSection(into); err != nil {
 				return err

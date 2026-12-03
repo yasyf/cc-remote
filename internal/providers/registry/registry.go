@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/yasyf/cc-remote/internal/providers"
+	"github.com/yasyf/cc-remote/internal/providers/boat"
 	"github.com/yasyf/cc-remote/internal/providers/namespace"
 	"github.com/yasyf/cc-remote/internal/providers/sprites"
 )
@@ -46,6 +47,17 @@ func New(kind string, host Host, section func(into any) error) (providers.Provid
 			return nil, fmt.Errorf("providers.%s: %w", kind, err)
 		}
 		return provider, nil
+	case boat.Name:
+		config := boat.Config{TTL: boat.DefaultTTL}
+		if err := section(&config); err != nil {
+			return nil, fmt.Errorf("providers.%s: %w", kind, err)
+		}
+		config.StateDir = host.StateDir
+		provider, err := boat.New(config)
+		if err != nil {
+			return nil, fmt.Errorf("providers.%s: %w", kind, err)
+		}
+		return provider, nil
 	}
-	return nil, fmt.Errorf("unknown provider kind %q; want %s or %s", kind, sprites.Name, namespace.Name)
+	return nil, fmt.Errorf("unknown provider kind %q; want %s, %s, or %s", kind, sprites.Name, namespace.Name, boat.Name)
 }
