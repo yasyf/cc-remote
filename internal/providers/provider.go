@@ -76,18 +76,19 @@ const (
 )
 
 type Traits struct {
-	LocalDisk        string
-	LocalDiskReserve int64
-	LocalDiskSkip    []string
-	TailnetMode      TailnetMode
-	Supervisor       Supervisor
-	Platform         string
-	GoBuildJobs      int
-	CargoBuildJobs   int
-	GoMemoryLimit    int64
-	BuildCacheFloor  int64
-	MemoryMax        int64
-	MemoryHigh       int64
+	LocalDisk         string
+	LocalDiskReserve  int64
+	LocalDiskSkip     []string
+	TailnetMode       TailnetMode
+	Supervisor        Supervisor
+	Platform          string
+	ManagedSystemBins []string
+	GoBuildJobs       int
+	CargoBuildJobs    int
+	GoMemoryLimit     int64
+	BuildCacheFloor   int64
+	MemoryMax         int64
+	MemoryHigh        int64
 }
 
 type Spec struct {

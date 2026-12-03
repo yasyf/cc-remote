@@ -60,6 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It is held in `/dev/shm` until the command opens it, then removed.
 
 ### Fixed
+- **Boat creates and wakes return as soon as the sandbox is ready or idle, while suspend and snapshot save wait for hydration.**
+- **Boat exposes pinned `claude` and `codex` only through `~/.local/bin`, without writing or verifying `/usr/local/bin/{claude,codex}`.**
 - **`cc-remote step` says when a suspend stopped its command.** Suspending a
   Sprite stops every service, the step's included, and a client that lost its
   connection for long enough let the Sprite suspend, so the command died before

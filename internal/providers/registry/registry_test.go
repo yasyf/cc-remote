@@ -107,15 +107,16 @@ func TestNewBoat(t *testing.T) {
 		t.Errorf("config = %+v, want default ttl %s and host state dir", got, boat.DefaultTTL)
 	}
 	wantTraits := providers.Traits{
-		TailnetMode:     providers.TailnetKernel,
-		Supervisor:      providers.SupervisorSystemd,
-		Platform:        "linux/amd64",
-		GoBuildJobs:     6,
-		CargoBuildJobs:  4,
-		GoMemoryLimit:   4 << 30,
-		BuildCacheFloor: 3 << 30,
-		MemoryMax:       15 << 30,
-		MemoryHigh:      14 << 30,
+		TailnetMode:       providers.TailnetKernel,
+		Supervisor:        providers.SupervisorSystemd,
+		Platform:          "linux/amd64",
+		ManagedSystemBins: []string{"claude", "codex"},
+		GoBuildJobs:       6,
+		CargoBuildJobs:    4,
+		GoMemoryLimit:     4 << 30,
+		BuildCacheFloor:   3 << 30,
+		MemoryMax:         15 << 30,
+		MemoryHigh:        14 << 30,
 	}
 	if traits := provider.Traits(); !reflect.DeepEqual(traits, wantTraits) {
 		t.Errorf("Traits() = %+v, want %+v", traits, wantTraits)

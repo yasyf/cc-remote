@@ -94,7 +94,7 @@ func Open(cfg *config.Config, provider providers.Provider, kind, profile string,
 	if supervisor := provider.Traits().Supervisor; machine.Payload != nil && supervisor != providers.SupervisorSpriteEnv {
 		return nil, fmt.Errorf("profile %s: machine %s mounts a payload, which only a %s host remounts at boot; provider %s runs %s", profile, kind, providers.SupervisorSpriteEnv, kind, supervisor)
 	}
-	rendered, err := render(cfg, kind, profile, machine, machine.Payload != nil, provider.Traits().Platform)
+	rendered, err := render(cfg, kind, profile, machine, machine.Payload != nil, provider.Traits())
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +157,7 @@ type rendered struct {
 	captainHook      bool
 }
 
-func render(cfg *config.Config, kind, profile string, machine config.Machine, payload bool, platform string) (rendered, error) {
+func render(cfg *config.Config, kind, profile string, machine config.Machine, payload bool, traits providers.Traits) (rendered, error) {
 	inventory, err := images.Load(cfg.ScriptPath(cfg.Inventory))
 	if err != nil {
 		return rendered{}, err
@@ -165,7 +165,7 @@ func render(cfg *config.Config, kind, profile string, machine config.Machine, pa
 	if !payload {
 		inventory.Apt.Payload = nil
 	}
-	scripts, err := images.Render(inventory, profile)
+	scripts, err := images.Render(inventory, profile, traits.ManagedSystemBins...)
 	if err != nil {
 		return rendered{}, err
 	}
@@ -192,7 +192,7 @@ func render(cfg *config.Config, kind, profile string, machine config.Machine, pa
 		out.imageSpec = scripts.Fingerprint()
 		return out, nil
 	}
-	image, err := images.RenderImage(inventory, profile, platform)
+	image, err := images.RenderImage(inventory, profile, traits.Platform)
 	if err != nil {
 		return rendered{}, err
 	}

@@ -51,7 +51,8 @@ func TestBoatCreateRefusesMismatchedSnapshotAndExtendsDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scripts, err := images.Render(inv, "lean")
+	boatTraits := (&boat.Provider{}).Traits()
+	scripts, err := images.Render(inv, "lean", boatTraits.ManagedSystemBins...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,11 +82,7 @@ func TestBoatCreateRefusesMismatchedSnapshotAndExtendsDeadline(t *testing.T) {
 	var ranMu sync.Mutex
 	var ran []string
 	base := &providertest.Fake{
-		Facts: providers.Traits{
-			TailnetMode: providers.TailnetKernel,
-			Supervisor:  providers.SupervisorSystemd,
-			Platform:    "linux/amd64",
-		},
+		Facts: boatTraits,
 		Handle: func(_ string, cmd []string, _ []byte) providers.Result {
 			ranMu.Lock()
 			ran = append(ran, strings.Join(cmd, " "))
@@ -184,7 +181,8 @@ func TestCreateReadinessFailureKeepsRecordedMachineID(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			scripts, err := images.Render(inv, "lean")
+			boatTraits := (&boat.Provider{}).Traits()
+			scripts, err := images.Render(inv, "lean", boatTraits.ManagedSystemBins...)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -207,11 +205,7 @@ func TestCreateReadinessFailureKeepsRecordedMachineID(t *testing.T) {
 				t.Fatal(err)
 			}
 			base := &providertest.Fake{
-				Facts: providers.Traits{
-					TailnetMode: providers.TailnetKernel,
-					Supervisor:  providers.SupervisorSystemd,
-					Platform:    "linux/amd64",
-				},
+				Facts: boatTraits,
 			}
 			fake := &failingReadinessFake{
 				Fake:        base,

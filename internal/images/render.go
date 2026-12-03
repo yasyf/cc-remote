@@ -106,22 +106,31 @@ type native struct {
 	Bin string
 }
 
-type view struct {
-	Inventory
-	Tools           []Artifact
-	Prepare         []string
-	Cursor          *Cursor
-	Services        []Service
-	SocketServices  []Service
-	ProcessServices []Service
-	SystemTrees     []tree
-	HomeTrees       []tree
-	ReadyTimeout    float64
-	Natives         []native
-	Closure         *closureView
+type systemLink struct {
+	Bin    string
+	Target string
+	Verify []string
 }
 
-func newView(inv Inventory, profile string) view {
+type view struct {
+	Inventory
+	Tools             []Artifact
+	Prepare           []string
+	Cursor            *Cursor
+	Services          []Service
+	SocketServices    []Service
+	ProcessServices   []Service
+	SystemTrees       []tree
+	HomeTrees         []tree
+	ReadyTimeout      float64
+	Natives           []native
+	Closure           *closureView
+	ManagedSystemBins []string
+	SystemLinks       []string
+	UserSystemLinks   []systemLink
+}
+
+func newView(inv Inventory, profile string, managedSystemBins ...string) view {
 	tools := inv.effectiveTools(profile)
 	cur := inv.effectiveCursor(profile)
 	services := inv.effectiveServices(profile)
@@ -134,19 +143,56 @@ func newView(inv Inventory, profile string) view {
 		}
 	}
 	return view{
-		Inventory:       inv,
-		Tools:           tools,
-		Prepare:         slices.Concat(inv.Prepare, inv.Profiles[profile].Prepare),
-		Cursor:          cur,
-		Services:        services,
-		SocketServices:  socketServices,
-		ProcessServices: processServices,
-		SystemTrees:     systemTrees(inv),
-		HomeTrees:       homeTrees(inv, tools, cur),
-		ReadyTimeout:    readyTimeout.Seconds(),
-		Natives:         natives(inv),
-		Closure:         closure(inv),
+		Inventory:         inv,
+		Tools:             tools,
+		Prepare:           slices.Concat(inv.Prepare, inv.Profiles[profile].Prepare),
+		Cursor:            cur,
+		Services:          services,
+		SocketServices:    socketServices,
+		ProcessServices:   processServices,
+		SystemTrees:       systemTrees(inv),
+		HomeTrees:         homeTrees(inv, tools, cur),
+		ReadyTimeout:      readyTimeout.Seconds(),
+		Natives:           natives(inv),
+		Closure:           closure(inv),
+		ManagedSystemBins: slices.Clone(managedSystemBins),
+		SystemLinks:       systemLinks(inv, managedSystemBins),
+		UserSystemLinks:   userSystemLinks(inv, managedSystemBins),
 	}
+}
+
+func systemLinks(inv Inventory, managedSystemBins []string) []string {
+	if len(managedSystemBins) == 0 {
+		return inv.Links
+	}
+	var links []string
+	for _, link := range inv.Links {
+		if !slices.Contains(managedSystemBins, link) {
+			links = append(links, link)
+		}
+	}
+	return links
+}
+
+func userSystemLinks(inv Inventory, managedSystemBins []string) []systemLink {
+	if len(managedSystemBins) == 0 {
+		return nil
+	}
+	var links []systemLink
+	for _, a := range inv.System {
+		bins := a.bins()
+		for _, bin := range slices.Sorted(maps.Keys(bins)) {
+			if !slices.Contains(managedSystemBins, bin) {
+				continue
+			}
+			target := quote(bins[bin])
+			if a.Format != Deb {
+				target = under("system_tool_dir", a.dir()+"/"+bins[bin])
+			}
+			links = append(links, systemLink{Bin: bin, Target: target, Verify: a.Verify})
+		}
+	}
+	return links
 }
 
 func newSystemView(inv Inventory) view {
@@ -293,16 +339,16 @@ func uvToolDir(tool PythonTool) string {
 	return name
 }
 
-func Render(inv Inventory, profile string) (Scripts, error) {
+func Render(inv Inventory, profile string, managedSystemBins ...string) (Scripts, error) {
 	bound, err := parse(inv)
 	if err != nil {
 		return Scripts{}, err
 	}
-	return renderScripts(bound, inv, profile)
+	return renderScripts(bound, inv, profile, managedSystemBins)
 }
 
-func renderScripts(bound *template.Template, inv Inventory, profile string) (Scripts, error) {
-	data := newView(inv, profile)
+func renderScripts(bound *template.Template, inv Inventory, profile string, managedSystemBins []string) (Scripts, error) {
+	data := newView(inv, profile, managedSystemBins...)
 	provision, err := execute(bound, "provision.sh", data)
 	if err != nil {
 		return Scripts{}, err
@@ -330,7 +376,7 @@ func renderImage(fsys fs.FS, inv Inventory, profile, platform string) (Context, 
 	if err != nil {
 		return Context{}, err
 	}
-	scripts, err := renderScripts(bound, inv, profile)
+	scripts, err := renderScripts(bound, inv, profile, nil)
 	if err != nil {
 		return Context{}, err
 	}
@@ -444,24 +490,27 @@ func parseFrom(fsys fs.FS, inv Inventory, files ...string) (*template.Template, 
 		return quote(pkg+" @ git+file://") + `"$marketplace_dir"` + quote("/"+tool.Marketplace+"@"+refs[tool.Marketplace])
 	}
 	t, err := template.New("").Funcs(template.FuncMap{
-		"q":       quote,
-		"json":    indentJSON,
-		"install": installCall,
-		"stage":   stageCall,
+		"q":             quote,
+		"json":          indentJSON,
+		"install":       installCall,
+		"installSystem": installSystemCall,
+		"stage":         stageCall,
 		"createSpriteService": func() string {
 			return remote.CreateServiceFunc("sprite-env")
 		},
 		"debs": func(artifacts []Artifact) bool {
 			return slices.ContainsFunc(artifacts, func(a Artifact) bool { return a.Format == Deb })
 		},
-		"verify":     verifyCalls,
-		"wrappers":   wrapperCalls,
-		"wrapped":    wrapped,
-		"probed":     probedCalls,
-		"expand":     expand,
-		"executable": serviceExecutable,
-		"spec":       spec,
-		"under":      under,
+		"verify":       verifyCalls,
+		"verifySystem": verifySystemCalls,
+		"wrappers":     wrapperCalls,
+		"wrapped":      wrapped,
+		"probed":       probedCalls,
+		"probedSystem": probedSystemCalls,
+		"expand":       expand,
+		"executable":   serviceExecutable,
+		"spec":         spec,
+		"under":        under,
 		"home": func(rel string) string {
 			return under("HOME", rel)
 		},
@@ -541,6 +590,10 @@ func artifactDir(a Artifact, toolDir string) string {
 }
 
 func installCall(a Artifact, toolDir, binDir string) string {
+	return installSystemCall(a, toolDir, binDir, nil)
+}
+
+func installSystemCall(a Artifact, toolDir, binDir string, skip []string) string {
 	algorithm, digest := a.digest()
 	bins := a.bins()
 	words := make([]string, 0, 9+2*len(bins))
@@ -549,6 +602,9 @@ func installCall(a Artifact, toolDir, binDir string) string {
 		artifactDir(a, toolDir), `"$`+binDir+`"`,
 	)
 	for _, bin := range slices.Sorted(maps.Keys(bins)) {
+		if slices.Contains(skip, bin) {
+			continue
+		}
 		words = append(words, quote(a.link(bin)), quote(bins[bin]))
 	}
 	return strings.Join(words, " ")
@@ -560,13 +616,21 @@ func stageCall(a Artifact) string {
 }
 
 func verifyCalls(a Artifact, toolDir, binDir string) []string {
-	return linkCalls(a, toolDir, binDir, func(link, target string, args []string) []string {
+	return verifySystemCalls(a, toolDir, binDir, nil)
+}
+
+func verifySystemCalls(a Artifact, toolDir, binDir string, skip []string) []string {
+	return linkCalls(a, toolDir, binDir, skip, func(link, target string, args []string) []string {
 		return []string{strings.Join(append([]string{"verify_link", link, target}, args...), " ")}
 	})
 }
 
 func probedCalls(a Artifact, toolDir, binDir string) []string {
-	return linkCalls(a, toolDir, binDir, func(link, target string, args []string) []string {
+	return probedSystemCalls(a, toolDir, binDir, nil)
+}
+
+func probedSystemCalls(a Artifact, toolDir, binDir string, skip []string) []string {
+	return linkCalls(a, toolDir, binDir, skip, func(link, target string, args []string) []string {
 		return []string{
 			"verify_link " + link + " " + target,
 			strings.Join(append([]string{"probe", link}, args...), " "),
@@ -574,7 +638,7 @@ func probedCalls(a Artifact, toolDir, binDir string) []string {
 	})
 }
 
-func linkCalls(a Artifact, toolDir, binDir string, check func(link, target string, args []string) []string) []string {
+func linkCalls(a Artifact, toolDir, binDir string, skip []string, check func(link, target string, args []string) []string) []string {
 	_, digest := a.digest()
 	bins := a.bins()
 	args := make([]string, 0, len(a.Verify))
@@ -584,6 +648,9 @@ func linkCalls(a Artifact, toolDir, binDir string, check func(link, target strin
 	calls := make([]string, 0, 1+2*len(bins))
 	calls = append(calls, "verify_pin "+artifactDir(a, toolDir)+" "+quote(digest))
 	for _, bin := range slices.Sorted(maps.Keys(bins)) {
+		if slices.Contains(skip, bin) {
+			continue
+		}
 		target := quote(bins[bin])
 		if a.Format != Deb {
 			if a.Dest != "" {

@@ -261,7 +261,7 @@ provision_packages() {
 {{- if eq .Format "deb"}}
 
   echo {{q (printf "--- Installing %s %s" .Name .Version)}}
-  {{install . "tool_dir" "bin_dir"}}
+  {{installSystem . "tool_dir" "bin_dir" $.ManagedSystemBins}}
 {{- end}}
 {{- end}}
 {{- if debs .System}}
@@ -284,7 +284,7 @@ provision_packages() {
 {{- end}}
 {{- range .System}}
 {{- if eq .Format "deb"}}
-{{- range verify . "tool_dir" "bin_dir"}}
+{{- range verifySystem . "tool_dir" "bin_dir" $.ManagedSystemBins}}
   {{.}}
 {{- end}}
 {{- end}}
@@ -401,7 +401,7 @@ provision_tools() {
 {{- range .System}}
 {{- if ne .Format "deb"}}
   echo {{q (printf "--- Installing %s %s" .Name .Version)}}
-  queue_artifact {{install . "tool_dir" "bin_dir"}}
+  queue_artifact {{installSystem . "tool_dir" "bin_dir" $.ManagedSystemBins}}
 {{- end}}
 {{- end}}
   drain_artifacts
@@ -423,7 +423,7 @@ JSON
 {{- end}}
 {{- range .System}}
 {{- if ne .Format "deb"}}
-{{- range verify . "tool_dir" "bin_dir"}}
+{{- range verifySystem . "tool_dir" "bin_dir" $.ManagedSystemBins}}
   {{.}}
 {{- end}}
 {{- end}}

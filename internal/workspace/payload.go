@@ -65,7 +65,7 @@ func BuildPayload(ctx context.Context, cfg *config.Config, provider providers.Pr
 	if machine.Image != "" {
 		return PayloadBuild{}, fmt.Errorf("profile %s boots %s machines from image %q; a payload is built on a machine provisioned in place", profile, kind, machine.Image)
 	}
-	rendered, err := render(cfg, kind, profile, machine, true, provider.Traits().Platform)
+	rendered, err := render(cfg, kind, profile, machine, true, provider.Traits())
 	if err != nil {
 		return PayloadBuild{}, err
 	}
