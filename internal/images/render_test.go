@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -1018,5 +1019,119 @@ func TestRenderInstallsWrappersOverTheirRealLinks(t *testing.T) {
 	}
 	if bytes.Contains(bare.Plugins, []byte("wrapper")) {
 		t.Error("an inventory without wraps renders the wrapper functions")
+	}
+}
+
+func TestRenderBoatManagedSystemBinsExposeOnlyUnderUserBinAndLeaveSpritesUnchanged(t *testing.T) {
+	inv, err := Load(filepath.Join("..", "..", "examples", "inventory.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	closureSprites, err := Render(inv, "agents")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`  ln -sfn "$system_bin_dir/"'claude' "$bin_dir/"'claude'`,
+		`  ln -sfn "$system_bin_dir/"'codex' "$bin_dir/"'codex'`,
+		`  verify_link "$system_bin_dir/"'claude' "$system_tool_dir/"'claude-2.1.285/claude'`,
+		`  probe "$system_bin_dir/"'claude' '--version'`,
+		`  verify_link "$system_bin_dir/"'codex' "$system_tool_dir/"'codex-0.159.2/codex-x86_64-unknown-linux-musl'`,
+		`  probe "$system_bin_dir/"'codex' '--version'`,
+		`  verify_link "$bin_dir/"'claude' "$system_bin_dir/"'claude'`,
+		`  verify_link "$bin_dir/"'codex' "$system_bin_dir/"'codex'`,
+	} {
+		if !strings.Contains(string(closureSprites.Plugins), want) {
+			t.Errorf("closure sprites plugins.sh lacks %q", want)
+		}
+	}
+
+	inv.Apt.Payload = nil
+	sprites, err := Render(inv, "agents")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boatScripts, err := Render(inv, "agents", "claude", "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	boatProvision := string(boatScripts.ProvisionScript)
+	boatPlugins := string(boatScripts.Plugins)
+	for _, forbidden := range []string{
+		"/usr/local/bin/claude",
+		"/usr/local/bin/codex",
+		`"$system_bin_dir/"'claude'`,
+		`"$system_bin_dir/"'codex'`,
+	} {
+		if strings.Contains(boatProvision, forbidden) {
+			t.Errorf("boat provision.sh references %q", forbidden)
+		}
+		if strings.Contains(boatPlugins, forbidden) {
+			t.Errorf("boat plugins.sh references %q", forbidden)
+		}
+	}
+	for _, forbidden := range []string{
+		`"$bin_dir" 'claude'`,
+		`"$bin_dir" 'codex'`,
+		`verify_link "$bin_dir/"'claude'`,
+		`verify_link "$bin_dir/"'codex'`,
+	} {
+		if strings.Contains(boatProvision, forbidden) {
+			t.Errorf("boat provision.sh links or verifies managed bin in system bin dir: %q", forbidden)
+		}
+	}
+	for _, want := range []string{
+		`"$tool_dir/"'claude-2.1.285' "$bin_dir"` + "\n",
+		`"$tool_dir/"'codex-0.159.2' "$bin_dir"` + "\n",
+		`  verify_pin "$tool_dir/"'claude-2.1.285' '33dad1ec615a2e08cc78b494f05c110e49916de2c79d78ec8799ebf46b233d29'`,
+		`  verify_pin "$tool_dir/"'codex-0.159.2' '26586b0d246d41a799b0ef8ee1add370f0fb0721b3709340f28db612381616ea'`,
+		`  verify_link "$bin_dir/"'uv' "$tool_dir/"'uv-0.12.21/uv-x86_64-unknown-linux-musl/uv' '--version'`,
+	} {
+		if !strings.Contains(boatProvision, want) {
+			t.Errorf("boat provision.sh lacks %q", want)
+		}
+	}
+	for _, want := range []string{
+		`  ln -sfn "$system_tool_dir/"'claude-2.1.285/claude' "$bin_dir/"'claude'`,
+		`  ln -sfn "$system_tool_dir/"'codex-0.159.2/codex-x86_64-unknown-linux-musl' "$bin_dir/"'codex'`,
+		`  ln -sfn "$system_bin_dir/"'uv' "$bin_dir/"'uv'`,
+		`  ln -sfn "$system_bin_dir/"'uvx' "$bin_dir/"'uvx'`,
+		`  verify_pin "$system_tool_dir/"'claude-2.1.285' '33dad1ec615a2e08cc78b494f05c110e49916de2c79d78ec8799ebf46b233d29'`,
+		`  verify_pin "$system_tool_dir/"'codex-0.159.2' '26586b0d246d41a799b0ef8ee1add370f0fb0721b3709340f28db612381616ea'`,
+		`  verify_link "$system_bin_dir/"'uv' "$system_tool_dir/"'uv-0.12.21/uv-x86_64-unknown-linux-musl/uv' '--version'`,
+		`  verify_link "$bin_dir/"'claude' "$system_tool_dir/"'claude-2.1.285/claude' '--version'`,
+		`  verify_link "$bin_dir/"'codex' "$system_tool_dir/"'codex-0.159.2/codex-x86_64-unknown-linux-musl' '--version'`,
+		`  verify_link "$bin_dir/"'uv' "$system_bin_dir/"'uv'`,
+		`  verify_link "$bin_dir/"'uvx' "$system_bin_dir/"'uvx'`,
+	} {
+		if !strings.Contains(boatPlugins, want) {
+			t.Errorf("boat plugins.sh lacks %q", want)
+		}
+	}
+
+	spritesProvision := string(sprites.ProvisionScript)
+	spritesPlugins := string(sprites.Plugins)
+	for _, want := range []string{
+		`"$tool_dir/"'claude-2.1.285' "$bin_dir" 'claude' 'claude'`,
+		`"$tool_dir/"'codex-0.159.2' "$bin_dir" 'codex' 'codex-x86_64-unknown-linux-musl'`,
+		`  verify_link "$bin_dir/"'claude' "$tool_dir/"'claude-2.1.285/claude' '--version'`,
+		`  verify_link "$bin_dir/"'codex' "$tool_dir/"'codex-0.159.2/codex-x86_64-unknown-linux-musl' '--version'`,
+	} {
+		if !strings.Contains(spritesProvision, want) {
+			t.Errorf("sprites provision.sh lacks %q", want)
+		}
+	}
+	for _, want := range []string{
+		`  ln -sfn "$system_bin_dir/"'claude' "$bin_dir/"'claude'`,
+		`  ln -sfn "$system_bin_dir/"'codex' "$bin_dir/"'codex'`,
+		`  verify_link "$system_bin_dir/"'claude' "$system_tool_dir/"'claude-2.1.285/claude' '--version'`,
+		`  verify_link "$system_bin_dir/"'codex' "$system_tool_dir/"'codex-0.159.2/codex-x86_64-unknown-linux-musl' '--version'`,
+		`  verify_link "$bin_dir/"'claude' "$system_bin_dir/"'claude'`,
+		`  verify_link "$bin_dir/"'codex' "$system_bin_dir/"'codex'`,
+	} {
+		if !strings.Contains(spritesPlugins, want) {
+			t.Errorf("sprites plugins.sh lacks %q", want)
+		}
 	}
 }

@@ -899,7 +899,10 @@ run_install() {
   {{.}}
 {{- end}}
 {{- end}}
-{{- range .Links}}
+{{- range .UserSystemLinks}}
+  ln -sfn {{.Target}} "$bin_dir/"{{q .Bin}}
+{{- end}}
+{{- range .SystemLinks}}
   ln -sfn "$system_bin_dir/"{{q .}} "$bin_dir/"{{q .}}
 {{- end}}
 {{- with .CodexRuntime}}
@@ -1094,11 +1097,11 @@ verify_system() {
 {{- range .System}}
 {{- if $.Closure}}
   progress {{q (print "system:" .Name)}}
-{{- range probed . "system_tool_dir" "system_bin_dir"}}
+{{- range probedSystem . "system_tool_dir" "system_bin_dir" $.ManagedSystemBins}}
   {{.}}
 {{- end}}
 {{- else}}
-{{- range verify . "system_tool_dir" "system_bin_dir"}}
+{{- range verifySystem . "system_tool_dir" "system_bin_dir" $.ManagedSystemBins}}
   {{.}}
 {{- end}}
 {{- end}}
@@ -1147,7 +1150,16 @@ verify_user_links() {
 {{- end}}
 {{- end}}
 {{- end}}
-{{- range .Links}}
+{{- range .UserSystemLinks}}
+{{- if $.Closure}}
+  progress {{q (print "link:" .Bin)}}
+  verify_link "$bin_dir/"{{q .Bin}} {{.Target}}
+  probe "$bin_dir/"{{q .Bin}}{{range .Verify}} {{q .}}{{end}}
+{{- else}}
+  verify_link "$bin_dir/"{{q .Bin}} {{.Target}}{{range .Verify}} {{q .}}{{end}}
+{{- end}}
+{{- end}}
+{{- range .SystemLinks}}
 {{- if $.Closure}}
   progress {{q (print "link:" .)}}
 {{- end}}

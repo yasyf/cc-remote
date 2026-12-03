@@ -218,7 +218,7 @@ func buildBoatSnapshot(ctx context.Context, cfg *config.Config, provider *boat.P
 		return err
 	}
 	inventory.Apt.Payload = nil
-	scripts, err := images.Render(inventory, profile)
+	scripts, err := images.Render(inventory, profile, provider.Traits().ManagedSystemBins...)
 	if err != nil {
 		return err
 	}
@@ -283,11 +283,6 @@ func buildBoatSnapshot(ctx context.Context, cfg *config.Config, provider *boat.P
 	}
 	if err := scripts.Natives(ctx, run); err != nil {
 		return err
-	}
-	if claudePath := inventory.PinnedSystemBinary("claude"); claudePath != "" {
-		if err := run(ctx, []string{"sh", "-c", `mkdir -p "$HOME/.local/bin" && ln -sfn ` + remote.Quote(claudePath) + ` "$HOME/.local/bin/claude"`}, nil); err != nil {
-			return fmt.Errorf("link pinned claude: %w", err)
-		}
 	}
 	switch {
 	case len(helperBytes) > 0:

@@ -190,15 +190,16 @@ func (p *Provider) TTL() time.Duration { return p.Config.TTL }
 
 func (p *Provider) Traits() providers.Traits {
 	return providers.Traits{
-		TailnetMode:     providers.TailnetKernel,
-		Supervisor:      providers.SupervisorSystemd,
-		Platform:        Platform,
-		GoBuildJobs:     largeGoBuildJobs,
-		CargoBuildJobs:  largeCargoJobs,
-		GoMemoryLimit:   largeGoMemLimit,
-		BuildCacheFloor: largeCacheFloor,
-		MemoryMax:       largeMemoryMax,
-		MemoryHigh:      largeMemoryHigh,
+		TailnetMode:       providers.TailnetKernel,
+		Supervisor:        providers.SupervisorSystemd,
+		Platform:          Platform,
+		ManagedSystemBins: []string{"claude", "codex"},
+		GoBuildJobs:       largeGoBuildJobs,
+		CargoBuildJobs:    largeCargoJobs,
+		GoMemoryLimit:     largeGoMemLimit,
+		BuildCacheFloor:   largeCacheFloor,
+		MemoryMax:         largeMemoryMax,
+		MemoryHigh:        largeMemoryHigh,
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -106,6 +107,15 @@ system:
     sha256: 0000000000000000000000000000000000000000000000000000000000000001
     format: binary
     verify: [--version]
+  - name: codex
+    version: 0.1.0
+    url: https://example.test/codex.tar.gz
+    sha256: 0000000000000000000000000000000000000000000000000000000000000002
+    format: tar.gz
+    bins:
+      codex: codex-bin
+    verify: [--version]
+links: [claude, codex]
 `
 	if err := os.WriteFile(invPath, []byte(invYAML), 0o600); err != nil {
 		t.Fatal(err)
@@ -114,7 +124,7 @@ system:
 	if err != nil {
 		t.Fatal(err)
 	}
-	scripts, err := images.Render(inv, "lean")
+	scripts, err := images.Render(inv, "lean", (&boat.Provider{}).Traits().ManagedSystemBins...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +152,7 @@ system:
 		t.Fatal(err)
 	}
 
-	runCase := func(t *testing.T, failScrub bool) ([]string, string, bool, bool, string, error) {
+	runCase := func(t *testing.T, failScrub bool) ([]string, map[string][]byte, string, bool, bool, string, error) {
 		t.Helper()
 		var mu sync.Mutex
 		var cmds []string
@@ -288,15 +298,15 @@ system:
 		var out bytes.Buffer
 		runErr := buildBoatSnapshot(t.Context(), cfg, p, "lean", helperFile, &out, io.Discard)
 		mu.Lock()
-		gotFrom, gotCmds, gotSaved, gotHydrated, gotDestroyed := createFrom, slices.Clone(cmds), savedName, savedHydrated, destroyed
+		gotFrom, gotCmds, gotUploaded, gotSaved, gotHydrated, gotDestroyed := createFrom, slices.Clone(cmds), maps.Clone(uploaded), savedName, savedHydrated, destroyed
 		mu.Unlock()
 		if gotFrom != "" {
 			t.Errorf("CreateFresh sent from=%q, want empty", gotFrom)
 		}
-		return gotCmds, gotSaved, gotHydrated, gotDestroyed, out.String(), runErr
+		return gotCmds, gotUploaded, gotSaved, gotHydrated, gotDestroyed, out.String(), runErr
 	}
 
-	cmds, saved, savedHydrated, destroyed, stdout, err := runCase(t, false)
+	cmds, uploaded, saved, savedHydrated, destroyed, stdout, err := runCase(t, false)
 	if err != nil {
 		t.Fatalf("buildBoatSnapshot = %v", err)
 	}
@@ -317,7 +327,6 @@ system:
 		"plugins.sh.tmp",
 		"plugins.sh install",
 		"plugins.sh natives",
-		"/opt/cc-remote/tools/claude-2.1.1/claude",
 		"$HOME/.local/bin/cc-remote.tmp",
 		`bash -s home "$HOME"`,
 	} {
@@ -325,8 +334,38 @@ system:
 			t.Errorf("build commands lacked %q:\n%s", want, joined)
 		}
 	}
+	var pluginsScript string
+	for _, raw := range uploaded {
+		if strings.Contains(string(raw), "verify_user_links()") {
+			pluginsScript = string(raw)
+			break
+		}
+	}
+	if pluginsScript == "" {
+		t.Fatal("buildBoatSnapshot did not upload plugins.sh")
+	}
+	for _, want := range []string{
+		`  ln -sfn "$system_tool_dir/"'claude-2.1.1/claude' "$bin_dir/"'claude'`,
+		`  ln -sfn "$system_tool_dir/"'codex-0.1.0/codex-bin' "$bin_dir/"'codex'`,
+		`  verify_link "$bin_dir/"'claude' "$system_tool_dir/"'claude-2.1.1/claude' '--version'`,
+		`  verify_link "$bin_dir/"'codex' "$system_tool_dir/"'codex-0.1.0/codex-bin' '--version'`,
+	} {
+		if !strings.Contains(pluginsScript, want) {
+			t.Errorf("uploaded plugins.sh lacked %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		"/usr/local/bin/claude",
+		"/usr/local/bin/codex",
+		`"$system_bin_dir/"'claude'`,
+		`"$system_bin_dir/"'codex'`,
+	} {
+		if strings.Contains(pluginsScript, forbidden) {
+			t.Errorf("uploaded plugins.sh referenced %q", forbidden)
+		}
+	}
 
-	_, failedSaved, _, failedDestroyed, _, err := runCase(t, true)
+	_, _, failedSaved, _, failedDestroyed, _, err := runCase(t, true)
 	if err == nil || !strings.Contains(err.Error(), "scrub snapshot") {
 		t.Fatalf("scrub failure = %v, want scrub error", err)
 	}
