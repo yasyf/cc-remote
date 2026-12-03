@@ -950,7 +950,7 @@ run_install() {
 {{- end}}
   )
 {{- end}}
-{{- if .CodexRuntime}}
+{{- if .CodexHooks}}
   install_codex_hooks
 {{- end}}
   local link_check=spelling

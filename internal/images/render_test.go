@@ -180,6 +180,21 @@ func TestRenderScopesProfileTools(t *testing.T) {
 	}
 }
 
+func TestRenderInstallsCodexHooksWithoutACodexRuntime(t *testing.T) {
+	inventory := validInventory()
+	inventory.CodexRuntime = nil
+	scripts, err := Render(inventory, "agents")
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	if !bytes.Contains(scripts.Plugins, []byte("\n  install_codex_hooks\n")) {
+		t.Error("plugins.sh skips the Codex hooks install when the inventory pins no Codex runtime")
+	}
+	if !bytes.Contains(scripts.ProvisionScript, []byte("\npack_codex_hooks() {")) {
+		t.Error("provision.sh packs no Codex hooks when the inventory pins no Codex runtime")
+	}
+}
+
 func TestRenderPluginsServicesAndEnv(t *testing.T) {
 	scripts, err := Render(validInventory(), "agents")
 	if err != nil {
