@@ -6,6 +6,11 @@ stays unchanged.
 
 The current release and verification status is in the [README](../README.md).
 
+To open an existing recorded workspace interactively with no worker, run
+`cc-remote attach <workspace>`: Rex is the default attach surface, and Orca is
+selected when called from an Orca terminal (`ORCA_TERMINAL_HANDLE` set, unless
+`REX_BLOCK` is set or `--via` overrides it).
+
 ## Configure the repository
 
 Start with [examples/config.yaml](../examples/config.yaml), replace its

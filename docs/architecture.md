@@ -54,7 +54,7 @@ dependency installation and platform startup are task-specific actions. A
 profile can supply those commands when needed, including a full-stack Boat or
 Namespace environment.
 
-On Boat, long-lived services (`tailscaled`, `orcad`, memory limits via a
+On Boat, long-lived services (`tailscaled`, `cc-remote-orca`, memory limits via a
 `user.slice.d` drop-in, and non-API step runners) run as enabled `systemd` units
 so they come back after a stop and resume. `cc-remote step` uses Boat's native
 detached-command API (`Detacher`) and extends the sandbox's wall-clock TTL

@@ -68,4 +68,33 @@ from that one executable, never with `-r`, never from a directory, and never by
 changing Gatekeeper's system policy. An agent that installed the release runs
 this recovery itself. It repairs an installation and needs no approval.
 
+## Attach to a workspace
+
+Open an existing recorded workspace (from `create`, `pool claim`, or
+`orca create`) for interactive work without starting a worker or sending a
+prompt:
+
+```bash
+cc-remote attach <workspace> [--via rex|orca] [--config .cc-remote/config.yaml]
+```
+
+Without `--via`, surface selection follows the calling terminal:
+
+1. `REX_BLOCK` is set -> `rex`
+2. `ORCA_TERMINAL_HANDLE` is set -> `orca`
+3. Otherwise -> `rex`
+
+The command prints the chosen surface, why it was selected, and the connection
+details as JSON.
+
+- **Rex** wakes a suspended machine so its SSH fragment carries fresh connection
+  details, registers `ssh://<workspace>` with `rex hosts add` when not already
+  listed, and opens a session labelled `<workspace>` in the checkout directory
+  unless one already exists. It requires `rex` on `PATH` (see the
+  [Rex download page](https://www.superlogical.com/rex/download)) and fails
+  without falling back to Orca when `rex` is missing.
+- **Orca** reports an already-paired environment as attached without re-pairing;
+  otherwise it starts the Orca runtime, forwards its port, pairs the environment
+  under the workspace name, and adds the checkout as an Orca repo.
+
 Licensed under [PolyForm-Noncommercial-1.0.0](LICENSE).

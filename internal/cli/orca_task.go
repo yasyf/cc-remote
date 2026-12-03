@@ -112,6 +112,7 @@ type orcaLaunch struct {
 	ref, title     string
 	agent          orca.Agent
 	existing, warm bool
+	noWorker       bool
 	beforeWorker   string
 	transcript     []byte
 	author         author
@@ -452,7 +453,7 @@ func (l *orcaLaunch) prime(ctx context.Context, session *workspace.Session, runn
 		if result, err = session.Resume(ctx, name); err != nil {
 			return nil, err
 		}
-		if err = checkRetained(ctx, session, result); err == nil {
+		if err = checkRetained(ctx, session, result); err == nil && !l.noWorker {
 			keys, err = captureKeys(ctx, session.Config.State(), session.Config.Orca.Keys, l.agent)
 		}
 	case openContinued:
@@ -463,7 +464,7 @@ func (l *orcaLaunch) prime(ctx context.Context, session *workspace.Session, runn
 			return nil, err
 		}
 		runtime.Restart = true
-		if err = checkCheckout(ctx, session, "check the continued checkout", result.Name, result.Machine, result.ProjectRoot); err == nil {
+		if err = checkCheckout(ctx, session, "check the continued checkout", result.Name, result.Machine, result.ProjectRoot); err == nil && !l.noWorker {
 			keys, err = captureKeys(ctx, session.Config.State(), session.Config.Orca.Keys, l.agent)
 		}
 	case openSpare:
@@ -504,9 +505,13 @@ func (l *orcaLaunch) prime(ctx context.Context, session *workspace.Session, runn
 		task.Pregrant, task.claimed, task.booted, task.author, task.drift = pregrant, opening == openSpare, booted, l.author, result.HookDrift
 		task.beforeWorker = l.beforeWorker
 		task.transcript = l.transcript
-		err = driver.launch(ctx, session, task, runtime, keys, cmp.Or(l.title, result.Name))
+		if l.noWorker {
+			err = driver.attach(ctx, session, task, runtime)
+		} else {
+			err = driver.launch(ctx, session, task, runtime, keys, cmp.Or(l.title, result.Name))
+		}
 	}
-	if err == nil {
+	if err == nil && finish != nil {
 		err = finish(ctx, driver, task)
 	}
 	return task, err
@@ -984,6 +989,52 @@ func orcaRetain(session *workspace.Session, resumed bool) func(context.Context, 
 	}
 }
 
+func (d orcaDriver) pair(ctx context.Context, session *workspace.Session, task *orcaTask, runtime orca.Runtime) (orca.Remote, orca.Repo, error) {
+	var ready orca.Ready
+	var pairing string
+	var err error
+	if booted := task.booted; booted != nil {
+		ready, pairing, err = booted.ready, booted.pairing, booted.err
+	} else {
+		ready, pairing, err = d.start(ctx, session, task, runtime)
+	}
+	if err != nil {
+		return orca.Remote{}, orca.Repo{}, err
+	}
+	task.RuntimeID, task.ManagedServer = ready.RuntimeID, ready.ManagedServer
+	if err := d.save(task); err != nil {
+		return orca.Remote{}, orca.Repo{}, err
+	}
+	if err := task.ensure(ctx, session.Config.Path); err != nil {
+		return orca.Remote{}, orca.Repo{}, err
+	}
+	environment, err := d.client.AddEnvironment(ctx, task.Environment, pairing)
+	if err != nil {
+		return orca.Remote{}, orca.Repo{}, err
+	}
+	task.EnvironmentID = environment.ID
+	native := d.client.On(task.Environment, task.RuntimeID)
+	if _, err := native.Status(ctx); err != nil {
+		return orca.Remote{}, orca.Repo{}, errors.Join(err, d.save(task))
+	}
+	repo, err := native.AddRepo(ctx, task.ProjectRoot)
+	if err != nil {
+		return orca.Remote{}, orca.Repo{}, err
+	}
+	task.RepoID = repo.ID
+	if err := d.save(task); err != nil {
+		return orca.Remote{}, orca.Repo{}, err
+	}
+	return native, repo, nil
+}
+
+func (d orcaDriver) attach(ctx context.Context, session *workspace.Session, task *orcaTask, runtime orca.Runtime) error {
+	if _, _, err := d.pair(ctx, session, task, runtime); err != nil {
+		return err
+	}
+	return d.keep(task, session.Config.Path)
+}
+
 func (d orcaDriver) launch(ctx context.Context, session *workspace.Session, task *orcaTask, runtime orca.Runtime, keys secrets, title string) error {
 	policy, err := shellPolicy(ctx, session, task)
 	if err != nil {
@@ -993,38 +1044,8 @@ func (d orcaDriver) launch(ctx context.Context, session *workspace.Session, task
 	if err != nil {
 		return err
 	}
-	var ready orca.Ready
-	var pairing string
-	if booted := task.booted; booted != nil {
-		ready, pairing, err = booted.ready, booted.pairing, booted.err
-	} else {
-		ready, pairing, err = d.start(ctx, session, task, runtime)
-	}
+	native, repo, err := d.pair(ctx, session, task, runtime)
 	if err != nil {
-		return err
-	}
-	task.RuntimeID, task.ManagedServer = ready.RuntimeID, ready.ManagedServer
-	if err := d.save(task); err != nil {
-		return err
-	}
-	if err := task.ensure(ctx, session.Config.Path); err != nil {
-		return err
-	}
-	environment, err := d.client.AddEnvironment(ctx, task.Environment, pairing)
-	if err != nil {
-		return err
-	}
-	task.EnvironmentID = environment.ID
-	native := d.client.On(task.Environment, task.RuntimeID)
-	if _, err := native.Status(ctx); err != nil {
-		return errors.Join(err, d.save(task))
-	}
-	repo, err := native.AddRepo(ctx, task.ProjectRoot)
-	if err != nil {
-		return err
-	}
-	task.RepoID = repo.ID
-	if err := d.save(task); err != nil {
 		return err
 	}
 	if task.transcript != nil {
