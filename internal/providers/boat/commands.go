@@ -178,6 +178,13 @@ func (p *Provider) uploadStdin(ctx context.Context, id string, stdin io.Reader) 
 	if stdin == nil {
 		return "", nil
 	}
+	knownLen := int64(-1)
+	if sized, ok := stdin.(interface{ Len() int }); ok {
+		knownLen = int64(sized.Len())
+		if knownLen == 0 {
+			return "", nil
+		}
+	}
 	var first [1]byte
 	n, err := io.ReadFull(stdin, first[:])
 	if errors.Is(err, io.EOF) {
@@ -208,6 +215,9 @@ func (p *Provider) uploadStdin(ctx context.Context, id string, stdin io.Reader) 
 	req, err := http.NewRequestWithContext(ctx, method, parsed.String(), io.MultiReader(bytes.NewReader(first[:n]), stdin))
 	if err != nil {
 		return "", err
+	}
+	if knownLen >= 0 {
+		req.ContentLength = knownLen
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	resp, err := p.Client.Do(req)
