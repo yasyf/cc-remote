@@ -170,6 +170,27 @@ func TestRecords(t *testing.T) {
 	if got, err := records.Labels("alpha", created); err != nil || got != nil {
 		t.Errorf("Labels after Remove = %v, %v", got, err)
 	}
+	if err := records.Save("alpha", want, created); err != nil {
+		t.Fatal(err)
+	}
+	if pid, ok, err := records.Step("alpha", "s1"); err != nil || ok || pid != "" {
+		t.Errorf("Step before SaveStep = %q, %t, %v", pid, ok, err)
+	}
+	if err := records.SaveStep("alpha", "s1", "42"); err != nil {
+		t.Fatal(err)
+	}
+	if pid, ok, err := records.Step("alpha", "s1"); err != nil || !ok || pid != "42" {
+		t.Errorf("Step after SaveStep = %q, %t, %v; want 42, true", pid, ok, err)
+	}
+	if got, err := records.Labels("alpha", created); err != nil || !maps.Equal(got, want) {
+		t.Errorf("Labels after SaveStep = %v, %v; want %v", got, err, want)
+	}
+	if err := records.RemoveStep("alpha", "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if pid, ok, err := records.Step("alpha", "s1"); err != nil || ok || pid != "" {
+		t.Errorf("Step after RemoveStep = %q, %t, %v", pid, ok, err)
+	}
 }
 
 func TestOSRunner(t *testing.T) {

@@ -298,7 +298,7 @@ func destroy(t *testing.T, h Harness) {
 func traits(t *testing.T, h Harness) {
 	traits := h.Provider.Traits()
 	if !slices.Contains([]providers.TailnetMode{providers.TailnetKernel, providers.TailnetUserspace}, traits.TailnetMode) ||
-		!slices.Contains([]providers.Supervisor{providers.SupervisorSpriteEnv, providers.SupervisorSetsid}, traits.Supervisor) {
+		!slices.Contains([]providers.Supervisor{providers.SupervisorSpriteEnv, providers.SupervisorSetsid, providers.SupervisorSystemd}, traits.Supervisor) {
 		t.Errorf("Traits() = %+v, want a known tailnet mode and supervisor", traits)
 	}
 }
