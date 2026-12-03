@@ -241,3 +241,20 @@ profiles:
         format: binary
     prepare:
       - mkdir -p "$HOME/.kube"
+  cursor-worker:
+    cursor:
+      agent:
+        version: 2026.11.19
+        url: https://downloads.cursor.com/lab/2026.11.19/linux/x64/agent-cli-package.tar.gz
+        sha256: 0000000000000000000000000000000000000000000000000000000000000000
+        format: tar.gz
+        bins:
+          cursor-agent: dist-package/cursor-agent
+        verify: [--version]
+      plugins:
+        - name: example-cursor-plugin
+          github: example-org/example-cursor-plugin
+          ref: 0000000000000000000000000000000000000000
+          bins: [bin/example-cursor-plugin]
+      worker:
+        pool: example-pool

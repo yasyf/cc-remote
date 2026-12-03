@@ -60,6 +60,18 @@ func bakedOf(inv Inventory, profile, platform, inputs string, scripts Scripts, h
 	for _, p := range inv.Claude.Plugins {
 		baked.Plugins = append(baked.Plugins, p.ID+" "+p.Version)
 	}
+	if cur := inv.effectiveCursor(profile); cur != nil {
+		for _, p := range cur.Plugins {
+			entry := "cursor:" + p.Name + " " + p.GitHub + " ref:" + p.Ref
+			if p.Path != "" {
+				entry += " path:" + p.Path
+			}
+			if p.Version != "" {
+				entry += " " + p.Version
+			}
+			baked.Plugins = append(baked.Plugins, entry)
+		}
+	}
 	raw, err := json.MarshalIndent(baked, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("render the baked manifest: %w", err)

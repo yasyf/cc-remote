@@ -170,7 +170,7 @@ func render(cfg *config.Config, profile string, machine config.Machine, payload 
 	}
 	out := rendered{
 		scripts:          scripts,
-		private:          slices.ContainsFunc(inventory.Claude.Marketplaces, func(m images.Marketplace) bool { return m.Private }),
+		private:          inventory.PrivateSources(profile),
 		tailnetFromTools: inventory.TailnetFromTools(),
 		closure:          inventory.Apt.Payload != nil,
 		captainHook:      inventory.CaptainHook != nil,

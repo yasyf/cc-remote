@@ -76,7 +76,7 @@ jobs:
           cache: true
       - name: Render the example inventory and the closure fixture
         run: |
-          for profile in agents stack; do
+          for profile in agents stack cursor-worker; do
             go run ./cmd/cc-remote images render --inventory examples/inventory.yaml --profile "$profile" --out "$RUNNER_TEMP/images/$profile"
           done
           awk '/^image:/ { skip = 1; next } skip && /^[^ \t]/ { skip = 0 } !skip' examples/inventory.yaml > "$RUNNER_TEMP/closure-inventory.yaml"

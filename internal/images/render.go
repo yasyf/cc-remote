@@ -108,26 +108,44 @@ type native struct {
 
 type view struct {
 	Inventory
-	Tools        []Artifact
-	Prepare      []string
-	SystemTrees  []tree
-	HomeTrees    []tree
-	ReadyTimeout float64
-	Natives      []native
-	Closure      *closureView
+	Tools           []Artifact
+	Prepare         []string
+	Cursor          *Cursor
+	Services        []Service
+	SocketServices  []Service
+	ProcessServices []Service
+	SystemTrees     []tree
+	HomeTrees       []tree
+	ReadyTimeout    float64
+	Natives         []native
+	Closure         *closureView
 }
 
 func newView(inv Inventory, profile string) view {
-	tools := slices.Concat(inv.Tools, inv.Profiles[profile].Tools)
+	tools := inv.effectiveTools(profile)
+	cur := inv.effectiveCursor(profile)
+	services := inv.effectiveServices(profile)
+	var socketServices, processServices []Service
+	for _, s := range services {
+		if s.Ready != "" {
+			socketServices = append(socketServices, s)
+		} else {
+			processServices = append(processServices, s)
+		}
+	}
 	return view{
-		Inventory:    inv,
-		Tools:        tools,
-		Prepare:      slices.Concat(inv.Prepare, inv.Profiles[profile].Prepare),
-		SystemTrees:  systemTrees(inv),
-		HomeTrees:    homeTrees(inv, tools),
-		ReadyTimeout: readyTimeout.Seconds(),
-		Natives:      natives(inv),
-		Closure:      closure(inv),
+		Inventory:       inv,
+		Tools:           tools,
+		Prepare:         slices.Concat(inv.Prepare, inv.Profiles[profile].Prepare),
+		Cursor:          cur,
+		Services:        services,
+		SocketServices:  socketServices,
+		ProcessServices: processServices,
+		SystemTrees:     systemTrees(inv),
+		HomeTrees:       homeTrees(inv, tools, cur),
+		ReadyTimeout:    readyTimeout.Seconds(),
+		Natives:         natives(inv),
+		Closure:         closure(inv),
 	}
 }
 
@@ -175,7 +193,7 @@ func closure(inv Inventory) *closureView {
 	return c
 }
 
-func homeTrees(inv Inventory, tools []Artifact) []tree {
+func homeTrees(inv Inventory, tools []Artifact, cur *Cursor) []tree {
 	var trees []tree
 	for _, a := range tools {
 		rel := ".local/share/cc-remote/tools/" + a.dir()
@@ -204,6 +222,11 @@ func homeTrees(inv Inventory, tools []Artifact) []tree {
 	}
 	if settings {
 		trees = append(trees, tree{exposeCopy, required, ".claude/settings.json"})
+	}
+	if cur != nil {
+		for _, plugin := range cur.Plugins {
+			trees = append(trees, tree{exposeCopy, required, ".cursor/plugins/local/" + plugin.Name})
+		}
 	}
 	if inv.CodexRuntime != nil {
 		trees = append(trees,
@@ -312,8 +335,8 @@ func renderImage(fsys fs.FS, inv Inventory, profile, platform string) (Context, 
 		return Context{}, err
 	}
 	home := "/home/" + inv.Image.User
-	private := slices.ContainsFunc(inv.Claude.Marketplaces, func(m Marketplace) bool { return m.Private })
-	dockerfile, err := execute(bound, "Dockerfile", dockerfileView{Image: *inv.Image, Home: home, Private: private, Manifest: ManifestPath, Layers: homeLayers(inv, slices.Concat(inv.Tools, inv.Profiles[profile].Tools))})
+	private := inv.PrivateSources(profile)
+	dockerfile, err := execute(bound, "Dockerfile", dockerfileView{Image: *inv.Image, Home: home, Private: private, Manifest: ManifestPath, Layers: homeLayers(inv, inv.effectiveTools(profile))})
 	if err != nil {
 		return Context{}, err
 	}

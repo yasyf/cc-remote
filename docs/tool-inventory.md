@@ -37,13 +37,14 @@ target platform, so changes limited to image inputs can leave `tools` unchanged.
 | `links` | Executable names | Adds user links to installed system executables. |
 | `python` | `version`, `system`, `user` | System Python tools and user tool launchers through `uv`; fields are below. |
 | `claude` | `managedSettings`, `env`, `marketplaces`, `plugins` | Claude settings and pinned marketplace/plugin inventory. |
+| `cursor` | `agent`, `plugins`, `worker` | Optional Cursor provisioning; omitted inventories render no Cursor steps. `agent` pins a `cursor-agent` artifact under `$HOME/.local/share/cc-remote/tools` (or `cursor-agent` may come from `system` or `tools`). `plugins` unpacks pinned GitHub commits containing `.cursor-plugin/plugin.json` into `$HOME/.cursor/plugins/local/<name>`. `worker` supervises `cursor-agent worker --pool <pool> start` during configuration. |
 | `codexRuntime` | `version`, `url`, `sha256`, `plugins` | Pinned Codex runtime archive and selected runtime plugin names. Requires the `codex` executable in the artifact inventory. |
 | `captainHook` | `version`, `url`, `sha256` | Pinned Captain Hook host archive, installed through `capt-hookd package-install`. Requires `uv`. |
 | `cookiesync` | `schemaFingerprint` | Expected schema fingerprint; requires the `cookiesync` executable. Configuration writes `synckit/state.json` at this fingerprint if missing, before running `configure.run` commands or starting services. Configuration fails unless the file contains exactly one `synckit-state-v1` document at this fingerprint. |
 | `services` | Service list | User services started during configuration; fields are below. |
 | `prepare` | Shell command list | Runs as the user from `$HOME` after installation, before verification. Empty by default. |
 | `configure` | `env`, `run` | Declared runtime environment names and shell commands run during configuration. |
-| `profiles` | Map of names to `tools` and `prepare` | Adds tools and preparation commands for the selected profile. The base inventory always applies. |
+| `profiles` | Map of names to `tools`, `prepare`, and optional `cursor` | Adds tools, preparation commands, and opt-in Cursor configuration for the selected profile. The base inventory always applies. |
 
 ## Artifact fields
 
