@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Sprite downloads read in 64 MiB ranges, since the Sprites `fs/read` endpoint now answers 502 to a larger response and every payload build failed fetching its archive.**
+
 ### Added
 - **Boat (`boat.dev`) machine provider, made the default in `examples/config.yaml`.**
   Provision Ubuntu 24.04 sandboxes directly over the Boat v1 HTTP API using

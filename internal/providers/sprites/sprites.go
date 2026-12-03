@@ -26,8 +26,8 @@ const (
 	user       = "sprite"
 	pageSize   = 500
 	localDisk  = "/tmp"
-	// fs/read ends every response at 2147479552 bytes, even one whose Content-Range claims more.
-	downloadChunk = 1 << 30
+	// fs/read answers 502 to any response over about 64 MiB, measured Dec 3, 2026.
+	downloadChunk = 64 << 20
 )
 
 const (

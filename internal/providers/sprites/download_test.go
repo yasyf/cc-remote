@@ -80,8 +80,8 @@ func TestDownloadReadsAFileThroughTheAPIInRanges(t *testing.T) {
 	}{
 		{name: "reads a small file in one range", sprite: "s1", body: "hsqs payload bytes", probe: "bytes 0-0/18", reads: [][]string{probe, ranged("0-17")}},
 		{
-			name: "reads a file past the endpoint's 2 GiB response cap in 1 GiB ranges", sprite: "s1", size: 2154352640, probe: "bytes 0-0/2154352640",
-			reads: [][]string{probe, ranged("0-1073741823"), ranged("1073741824-2147483647"), ranged("2147483648-2154352639")},
+			name: "reads a file past the endpoint's response cap in 64 MiB ranges", sprite: "s1", size: 134217828, probe: "bytes 0-0/134217828",
+			reads: [][]string{probe, ranged("0-67108863"), ranged("67108864-134217727"), ranged("134217728-134217827")},
 		},
 		{
 			name: "fails on a range that arrives short", sprite: "s1", body: "hsqs payload bytes", probe: "bytes 0-0/18", short: true, reads: [][]string{probe, ranged("0-17")},
