@@ -143,7 +143,7 @@ func TestAttachRexRegistersHostOnceAndCreatesSessionOnlyWhenMissing(t *testing.T
 	}{
 		{
 			name:         "adds missing host and creates session",
-			hostsJSON:    `{"hosts":[{"label":"other"}]}`,
+			hostsJSON:    `{"hosts":[{"host":{"label":"other","endpoints":["ssh://other"]},"from":"home","held":false}]}`,
 			sessionsJSON: `{"sessions":[{"session_id":"session:other","label":"other"}]}`,
 			newJSON:      `{"session_id":"session:new-1"}`,
 			wantCalls: func(root string) []string {
@@ -158,7 +158,7 @@ func TestAttachRexRegistersHostOnceAndCreatesSessionOnlyWhenMissing(t *testing.T
 		},
 		{
 			name:         "skips hosts add when host is already listed ignoring case",
-			hostsJSON:    `{"hosts":[{"label":"Task-A"}]}`,
+			hostsJSON:    `{"hosts":[{"host":{"label":"Task-A","endpoints":["ssh://Task-A"]},"from":"home","held":false}]}`,
 			sessionsJSON: `{"sessions":[]}`,
 			newJSON:      `{"session_id":"session:new-2"}`,
 			wantCalls: func(root string) []string {
@@ -172,7 +172,7 @@ func TestAttachRexRegistersHostOnceAndCreatesSessionOnlyWhenMissing(t *testing.T
 		},
 		{
 			name:         "reuses existing session labelled after the workspace",
-			hostsJSON:    `{"hosts":[{"label":"task-a"}]}`,
+			hostsJSON:    `{"hosts":[{"host":{"label":"task-a","endpoints":["ssh://task-a"]},"from":"home","held":false}]}`,
 			sessionsJSON: `{"sessions":[{"session_id":"session:existing-1","label":"task-a"}]}`,
 			wantCalls: func(string) []string {
 				return []string{
