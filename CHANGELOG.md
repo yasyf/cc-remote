@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Boat (`boat.dev`) machine provider, made the default in `examples/config.yaml`.**
+  Provision Ubuntu 24.04 sandboxes directly over the Boat v1 HTTP API using
+  `BOAT_API_KEY` or the macOS Keychain item `cc-remote-boat-api-key` (account
+  `boat`). Supports saved snapshots (`--from`), `failFast` retry on 503,
+  `Retry-After` handling on 429, kernel-mode Tailscale, per-call OpenSSH host-key
+  pinning and tunneling via `/sshkey`, wall-clock TTL extension via `PATCH`,
+  detached commands via the new `Detacher` interface, and the `systemd`
+  supervisor for `tailscaled`, the Orca runtime, memory limits (`user.slice`
+  drop-in), and non-API step runners.
+- **`cc-remote images build --provider boat --profile <profile>`** builds a
+  Boat saved snapshot on a fresh sandbox, installs the rendered inventory
+  packages, tools, plugins, `cc-remote` helper, and pinned `claude` under
+  `~/.local/bin`, removes `/var/lib/tailscale` and credentials (refusing to save
+  if any remain), and saves `cc-remote-<profile>-<inventory hash>`. Boat creates
+  refuse snapshots whose hash does not match the current inventory.
+- **`cc-remote prompt <machine> [--agent claude|codex] [--model] [--effort] [--resume <conversation>] [--json] -- <prompt>`**
+  sends prompts to a Boat sandbox's native agent server via `POST /prompt` and
+  streams text deltas (or raw NDJSON frames with `--json`) from `/events/stream`,
+  resuming from the last `cursor` on stream drops.
+- **`cc-remote orca keep` extends finite-TTL workspaces.** Kept workspaces on
+  providers implementing `Extender` with a configured TTL (such as Boat and
+  Namespace) automatically renew through `Session.Extend` before their deadline
+  expires.
+- **Boat warm pool support.** `cc-remote orca pool` admits Boat workspaces
+  alongside Sprites; each Boat spare is created from the snapshot and then
+  stopped until claimed.
 - **`cc-remote step` streams, and a dropped caller can attach again.** Step
   prints its id to stderr first, takes `--id` so a caller can choose it, and
   streams the command's output as it is written instead of replaying it once the
@@ -27,6 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   none is ready, starts a fill, and prints the workspace and its machine.
 
 ### Changed
+- **Root cache directory moved from `/var/tmp/cc-remote` to `/var/lib/cc-remote/cache`.**
+  Boat saved snapshots preserve `/var/lib/...` and exclude `/var/tmp`, while
+  `/var/lib/cc-remote/cache` remains on the root filesystem on Sprites as well.
 - **`cc-remote step --stdin` keeps the forwarded stdin off the machine's disk.**
   It is held in `/dev/shm` until the command opens it, then removed.
 

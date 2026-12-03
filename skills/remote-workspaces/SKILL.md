@@ -1,6 +1,6 @@
 ---
 name: remote-workspaces
-description: Create, check, and retire a remote Orca workspace that cc-remote provisions on Sprites or Namespace. Use when an agent or task needs its own remote machine, when asked to pick a "Run on" recipe, to wait for or verify a remote workspace in Orca, to explain what SSH transport gives an Orca workspace, or to sleep, wake, or delete a remote workspace.
+description: Create, check, and retire a remote Orca workspace that cc-remote provisions on Boat, Sprites, or Namespace. Use when an agent or task needs its own remote machine, when asked to pick a "Run on" recipe, to wait for or verify a remote workspace in Orca, to explain what SSH transport gives an Orca workspace, or to sleep, wake, or delete a remote workspace.
 ---
 
 # Manage remote workspaces
@@ -185,7 +185,9 @@ Leave a finished task's workspace running.
 
 A Sprites recipe cannot sleep its machine. Its `suspend` fails and leaves the
 Sprite running, and the Sprite stays active while any connection holds it.
-`Delete Worktree` is the only card action that frees a Sprite.
+`Delete Worktree` is the only card action that frees a Sprite. A Boat recipe
+supports `Sleep` (stopping the sandbox) and `Wake` (resuming it); `cc-remote prompt`
+can also address Boat's native agent server directly on a running Boat sandbox.
 
 After an authorized delete, check that Orca kept nothing on that host:
 

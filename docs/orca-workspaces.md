@@ -10,9 +10,12 @@ The current release and verification status is in the [README](../README.md).
 
 Start with [examples/config.yaml](../examples/config.yaml), replace its
 placeholders, and save it as `.cc-remote/config.yaml` in the repository. Sign in
-to the selected provider's CLI on the machine running cc-remote.
+to the selected provider on the machine running cc-remote. For Boat, create an
+API key with `boat api-key create cc-remote --preset ci` and store it in
+`BOAT_API_KEY` or the macOS Keychain item `cc-remote-boat-api-key` (account
+`boat`), then bake the profile snapshot with `cc-remote images build --provider boat --profile lean`.
 
-Choose Sprites over SSH for an agent checkout. A profile's `checkout` is
+Choose Boat (the default) or Sprites over SSH for an agent checkout. A profile's `checkout` is
 `shallow` by default, a depth-1 clone of the requested ref. `blobless` opts into
 a clone with the whole history but no file contents until a checkout or diff
 needs them, so a rebase onto an older base finds its merge base; it takes about
@@ -67,7 +70,7 @@ change Orca's worktree settings.
 With the example's `lean` profile, start the preflight and wait:
 
 ```sh
-cc-remote orca wait sprites-lean-ssh task-name --config .cc-remote/config.yaml
+cc-remote orca wait boat-lean-ssh task-name --config .cc-remote/config.yaml
 ```
 
 The preflight also requires an `Include` line in `~/.ssh/config` for the SSH
@@ -385,13 +388,17 @@ they close its forward, so keep never reopens a stopped lane's forward. A task
 launched by a release without keep is not kept until `reconnect` runs on it.
 keep logs to `orca/keeper.log` in the state directory.
 
-A Sprite task has no SSH forward. `cc-remote orca keep` listens on the task's
-recorded 127.0.0.1 port itself and carries each connection to the same port on
-the Sprite over the Sprites API's port proxy, so one process serves every kept
-Sprite task. `create`, `prepare`, and `reconnect` keep a Sprite task as soon as
-they need its forward and wait for keep to hold the port. keep reads the kept
-tasks every second, so `orca stop` and `destroy` close a Sprite lane's port and
-its open connections at once. For a Sprite task an earlier release recorded
+A Sprite or Boat task has no SSH forward. `cc-remote orca keep` listens on the
+task's recorded 127.0.0.1 port itself and carries each connection to the same
+port on the machine through the provider's tunnel (the Sprites API's port proxy,
+or an SSH tunnel authenticated via Boat's `/sshkey` endpoint), so one process
+serves every kept task. `create`, `prepare`, and `reconnect` keep a proxied task
+as soon as they need its forward and wait for keep to hold the port. keep reads
+the kept tasks every second, so `orca stop` and `destroy` close a lane's port
+and its open connections at once. For a kept workspace on a provider with a
+finite TTL (`Extender`, such as Boat or Namespace), keep also calls
+`Session.Extend` before half of the TTL remains so long-running lanes outlive
+their initial TTL. For a Sprite task an earlier release recorded
 with an SSH forward, keep leaves that forward running while its master answers,
 since a `prepare` of that release still runs its guest bootstrap and brief
 through it, and holds the same port once the master exits, so Orca's saved
@@ -531,9 +538,11 @@ measurement that assumes they were does not hold.
 
 ### Prepare a worker from the warm pool
 
-`prepare --warm` keeps unused agent-only Sprites ready and starts each worker
-on one of them, so a lane skips machine creation and tool installation. The
-name is the lane the worker is for, not a machine name:
+`prepare --warm` keeps unused agent-only Boat or Sprites workspaces ready and
+starts each worker on one of them, so a lane skips machine creation and tool
+installation. On Boat, each spare is created from the baked snapshot and then
+stopped until claimed. The name is the lane the worker is for, not a machine
+name:
 
 ```sh
 cc-remote orca prepare lane-name --warm --config .cc-remote/config.yaml \
@@ -541,7 +550,7 @@ cc-remote orca prepare lane-name --warm --config .cc-remote/config.yaml \
   --brief-file brief.md
 ```
 
-The pool needs the `sprites` provider and an agent-only profile: no `prepare`
+The pool needs the `boat` or `sprites` provider and an agent-only profile: no `prepare`
 steps and a `shallow` or `blobless` checkout. The command refuses any other
 provider or profile before it changes anything. `--warm` and `--existing` exclude each
 other, and `--existing` keeps its retained checkout and its refusal of `--ref`.

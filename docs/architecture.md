@@ -5,7 +5,7 @@ a different profile when its task needs a complete platform. The repository's
 setup commands belong to that profile; the environment manager supplies the
 host, checkout, tools, and lifecycle.
 
-cc-remote implements this separation with Sprites and Namespace backends,
+cc-remote implements this separation with Boat, Sprites, and Namespace backends,
 image, payload, and tool preparation, workspace lifecycle, and an Orca
 adapter. The [workspace guide](orca-workspaces.md) describes the client setup.
 The Orca composer flow and live personal-tailnet enrollment still need live
@@ -21,13 +21,15 @@ between them.
 flowchart LR
     Orca[Orca frontend] --> Core[cc-remote core]
     Config[Repository and tool configuration] --> Core
+    Core --> Boat[Boat backend]
     Core --> Sprites[Sprites backend]
     Core --> Namespace[Namespace backend]
-    Sprites --> AgentHost[Assigned agent environment]
+    Boat --> AgentHost[Assigned agent environment]
+    Sprites --> AgentHost
     Namespace --> AgentHost
 ```
 
-Orca is the current frontend. Sprites and Namespace are the current backends.
+Orca is the current frontend. Boat, Sprites, and Namespace are the current backends.
 Claude Code and Codex run inside an assigned environment; their choice does not
 change the provider lifecycle.
 
@@ -45,10 +47,21 @@ infrastructure.
 
 ## Prepare tools and checkout
 
-The lean profile selects Sprites over SSH with configured tools and plugins and
-a shallow checkout of the requested ref. Project dependency installation and
-platform startup are task-specific actions. A profile can supply those commands
-when needed, including a full-stack Namespace environment.
+The lean profile selects Boat over SSH by default (from a baked saved snapshot
+named `cc-remote-<profile>-<inventory hash>`), with Sprites and Namespace also
+supported, and fetches a shallow checkout of the requested ref. Project
+dependency installation and platform startup are task-specific actions. A
+profile can supply those commands when needed, including a full-stack Boat or
+Namespace environment.
+
+On Boat, long-lived services (`tailscaled`, `orcad`, memory limits via a
+`user.slice.d` drop-in, and non-API step runners) run as enabled `systemd` units
+so they come back after a stop and resume. `cc-remote step` uses Boat's native
+detached-command API (`Detacher`) and extends the sandbox's wall-clock TTL
+before launch; SSH access and tunnels fetch fresh host keys and endpoints from
+`/sshkey` on every call because a resume can land on a different host. On
+Boat, `cc-remote prompt` also wraps `POST /sandboxes/{id}/prompt` and streams
+`/events/stream` from the sandbox's native agent server.
 
 Each create request provisions a fresh provider machine named for the workspace.
 The selected image or [machine payload](tool-inventory.md#machine-payloads) can
@@ -158,8 +171,8 @@ CPUs held three Sprites at the 7.5 GiB throttle until ssh stopped answering.
 
 Go's module cache and mise's data directory are the exceptions to the
 volume on a Sprite. The tool install points `GOMODCACHE` at
-`/var/tmp/cc-remote/go-mod` with `go env -w`, and links `~/.local/share/mise` to `/var/tmp/cc-remote/mise`, since `/var/tmp`
-is on the root filesystem. A machine whose home already has a mise data
+`/var/lib/cc-remote/cache/go-mod` with `go env -w`, and links `~/.local/share/mise` to `/var/lib/cc-remote/cache/mise`, since `/var/lib/cc-remote/cache`
+is on the root filesystem (and is preserved by Boat saved snapshots, unlike `/var/tmp`). A machine whose home already has a mise data
 directory keeps it. A bare `mise install` in a repository pinning 43 tools
 wrote 3.9 GiB there; the volume took 328 MiB, mise's npm cache in
 `~/.cache/aube`. The volume holds the home, `/tmp`, and
