@@ -904,9 +904,10 @@ func newOrcaPoolFillCmd(runner orca.Runner) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "fill",
 		Short: "Create agent-free warm workspaces until orca.pool.ready of them are unused, then exit",
-		Long: `fill creates workspaces for the selected Sprite provider and profile until orca.pool.ready of them are
+		Long: `fill creates workspaces for the selected Boat or Sprite provider and profile until orca.pool.ready of them are
 recorded unused and still eligible, then exits. Each is a plain create labelled with the pool's compatibility
-key: tools, plugins, and a shallow checkout of config.ref, with no Orca runtime, task, worker, or API key. Fills
+key: tools, plugins, and a shallow checkout of config.ref, with no Orca runtime, task, or worker (Boat spares
+receive ANTHROPIC_API_KEY and OPENAI_API_KEY from orca.keys in the sandbox env at create; Sprite spares read no API key). Fills
 run side by side: each counts the ready workspaces and the ones other fills are still creating, reserves the
 shortfall, and creates those workspaces at once, so a claim that leaves the pool one short makes one create. A
 failed create is recorded as failed, logged, and left for the next claim's fill to replace, and its error is

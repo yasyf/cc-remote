@@ -142,7 +142,12 @@ there is refused.
 
 The worker's API key comes from the `orca.keys`
 command for its provider; the defaults read the macOS keychain items
-`cc-remote-anthropic-api-key` and `cc-remote-openai-api-key`. A Claude worker
+`cc-remote-anthropic-api-key` and `cc-remote-openai-api-key`. On Boat, workspace
+and warm-pool spare creates also pass the `anthropic` (`ANTHROPIC_API_KEY`) and
+`openai` (`OPENAI_API_KEY`) outputs in the sandbox's create `env` (keeping
+`noEnv: true` so account secrets stay out), giving Boat's native agent server
+the credentials `cc-remote prompt` needs; snapshot builds (`images build`) never
+receive keys. A Claude worker
 also receives the `openai` key as `OPENAI_API_KEY`, which codex never reads, so
 its terminal signs the machine's codex in with that key through
 `codex login --with-api-key` before Claude starts, and `codex exec` and
@@ -540,8 +545,9 @@ measurement that assumes they were does not hold.
 
 `prepare --warm` keeps unused agent-only Boat or Sprites workspaces ready and
 starts each worker on one of them, so a lane skips machine creation and tool
-installation. On Boat, each spare is created from the baked snapshot and then
-stopped until claimed. The name is the lane the worker is for, not a machine
+installation. On Boat, each spare is created from the baked snapshot with
+`ANTHROPIC_API_KEY` and `OPENAI_API_KEY` from `orca.keys` in its sandbox `env`
+(and `noEnv: true`), then stopped until claimed. The name is the lane the worker is for, not a machine
 name:
 
 ```sh
@@ -697,7 +703,9 @@ leaves the pool one short makes exactly one create, and a burst of claims
 refills in about one create's time instead of one after another. Each is a
 plain `create` with a `pool-` name and the pool label, so it holds tools,
 plugins, and a shallow checkout of `config.ref`. A fill starts no Orca runtime,
-records no task, starts no worker, and reads no API key. A failed create is
+records no task, and starts no worker; on Sprites it reads no API key, while on
+Boat it captures `orca.keys.anthropic` and `orca.keys.openai` for the sandbox's
+create `env` so `cc-remote prompt` works after claim. A failed create is
 recorded `failed` with the same error metadata and logged as a warning, and the
 fill reports it; the other creates go on, and the next claim's fill counts the
 shortfall again and replaces it.

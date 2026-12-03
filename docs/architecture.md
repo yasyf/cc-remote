@@ -59,9 +59,13 @@ On Boat, long-lived services (`tailscaled`, `orcad`, memory limits via a
 so they come back after a stop and resume. `cc-remote step` uses Boat's native
 detached-command API (`Detacher`) and extends the sandbox's wall-clock TTL
 before launch; SSH access and tunnels fetch fresh host keys and endpoints from
-`/sshkey` on every call because a resume can land on a different host. On
-Boat, `cc-remote prompt` also wraps `POST /sandboxes/{id}/prompt` and streams
-`/events/stream` from the sandbox's native agent server.
+`/sshkey` on every call because a resume can land on a different host. Boat
+workspace and warm-pool spare creates pass `ANTHROPIC_API_KEY` and
+`OPENAI_API_KEY` from `orca.keys` in the sandbox's create `env` while keeping
+`noEnv: true` so account secrets stay out; snapshot builder sandboxes created
+by `images build` (`CreateFresh`) receive no `env` and carry no credentials.
+`cc-remote prompt` wraps `POST /sandboxes/{id}/prompt` and streams
+`/events/stream` from the sandbox's native agent server using those keys.
 
 Each create request provisions a fresh provider machine named for the workspace.
 The selected image or [machine payload](tool-inventory.md#machine-payloads) can

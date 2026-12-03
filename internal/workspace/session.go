@@ -24,6 +24,7 @@ import (
 
 	"github.com/yasyf/cc-remote/internal/config"
 	"github.com/yasyf/cc-remote/internal/images"
+	"github.com/yasyf/cc-remote/internal/keys"
 	"github.com/yasyf/cc-remote/internal/providers"
 	"github.com/yasyf/cc-remote/internal/providers/boat"
 	"github.com/yasyf/cc-remote/internal/state"
@@ -248,10 +249,40 @@ func (s *Session) ProjectRoot() string {
 	return s.Config.ProjectRoot(s.Kind)
 }
 
-func (s *Session) spec(name string, labels map[string]string, allocated func(context.Context, providers.Machine) error) providers.Spec {
+func (s *Session) spec(name string, labels, env map[string]string, allocated func(context.Context, providers.Machine) error) providers.Spec {
 	machine := s.profile.Machine[s.Kind]
 	labels[LabelProfile] = s.Profile
-	return providers.Spec{Name: name, Profile: s.Profile, Image: machine.Image, Size: machine.Size, Region: machine.Region, Root: s.Config.Roots[s.Kind], Home: s.home, Labels: labels, Allocated: allocated}
+	return providers.Spec{Name: name, Profile: s.Profile, Image: machine.Image, Size: machine.Size, Region: machine.Region, Root: s.Config.Roots[s.Kind], Home: s.home, Labels: labels, Env: env, Allocated: allocated}
+}
+
+func (s *Session) boatAgentEnv(ctx context.Context) (map[string]string, error) {
+	if s.Kind != boat.Name {
+		return nil, nil
+	}
+	var env map[string]string
+	for _, entry := range []struct {
+		name     string
+		variable string
+	}{
+		{name: config.KeyAnthropic, variable: "ANTHROPIC_API_KEY"},
+		{name: config.KeyOpenAI, variable: "OPENAI_API_KEY"},
+	} {
+		command, ok := s.Config.Orca.Keys[entry.name]
+		if !ok {
+			continue
+		}
+		val, err := keys.Capture(ctx, s.State, command)
+		if err != nil {
+			clear(env)
+			return nil, fmt.Errorf("%s %w", entry.name, err)
+		}
+		if env == nil {
+			env = map[string]string{}
+		}
+		env[entry.variable] = string(val)
+		clear(val)
+	}
+	return env, nil
 }
 
 func (s *Session) allocated(record *Record) func(context.Context, providers.Machine) error {
@@ -439,6 +470,10 @@ func (s *Session) create(ctx context.Context, name string, source Source, labels
 	if err := s.unbound(name); err != nil {
 		return nil, err
 	}
+	env, err := s.boatAgentEnv(ctx)
+	if err != nil {
+		return nil, err
+	}
 	now := s.Now()
 	record := &Record{Name: name, Provider: s.Kind, Profile: s.Profile, Source: source, Image: s.image, ImageSpec: s.imageSpec, Unverified: true, CreatedAt: now}
 	if err := s.save(record); err != nil {
@@ -449,7 +484,7 @@ func (s *Session) create(ctx context.Context, name string, source Source, labels
 	var machine providers.Machine
 	created := s.timed(ctx, laneMain, "machine.create", name, func(ctx context.Context) error {
 		var err error
-		machine, err = s.Provider.Create(ctx, s.spec(name, labels, s.allocated(record)))
+		machine, err = s.Provider.Create(ctx, s.spec(name, labels, env, s.allocated(record)))
 		return err
 	})
 	if machine.ID != "" {

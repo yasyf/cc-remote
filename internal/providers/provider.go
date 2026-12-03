@@ -100,6 +100,7 @@ type Spec struct {
 	Root      string
 	Home      string
 	Labels    map[string]string
+	Env       map[string]string
 	Allocated func(ctx context.Context, machine Machine) error
 }
 
