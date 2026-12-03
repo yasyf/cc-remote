@@ -24,6 +24,7 @@ func NewRootCmd() *cobra.Command {
 		newResumeCmd(),
 		newSuspendCmd(),
 		newDestroyCmd(runner),
+		newAttachCmd(runner),
 		newExtendCmd(),
 		newStatusCmd(),
 		newVerifyCmd(),

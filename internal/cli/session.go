@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"github.com/yasyf/cc-remote/internal/frontends/orca"
 	"github.com/yasyf/cc-remote/internal/providers"
 	"github.com/yasyf/cc-remote/internal/providers/registry"
+	"github.com/yasyf/cc-remote/internal/state"
 	"github.com/yasyf/cc-remote/internal/tailnet"
 	"github.com/yasyf/cc-remote/internal/workspace"
 )
@@ -62,6 +64,35 @@ func (f *selection) open() (*workspace.Session, error) {
 		return nil, err
 	}
 	return session, nil
+}
+
+func (f *selection) openRecorded(name string) (*workspace.Session, error) {
+	if err := state.ValidateName(name); err != nil {
+		return nil, err
+	}
+	path := f.config
+	if path == "" {
+		path = config.DefaultPath()
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		return nil, err
+	}
+	record := &workspace.Record{}
+	found, err := state.Load(cfg.State().Workspace(name), record)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("%w for %s under %s", workspace.ErrNotRecorded, name, cfg.State())
+	}
+	kind := cmp.Or(f.provider, record.Provider)
+	profile := cmp.Or(f.profile, record.Profile)
+	provider, err := openProvider(cfg, kind)
+	if err != nil {
+		return nil, err
+	}
+	return workspace.Open(cfg, provider, kind, profile, platform(provider.Traits()))
 }
 
 func openProvider(cfg *config.Config, kind string) (providers.Provider, error) {
