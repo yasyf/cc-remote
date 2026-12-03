@@ -143,10 +143,11 @@ func TestStepWithDetacherLaunchesAttachesFromOffsetAndKills(t *testing.T) {
 	if !bytes.Equal(p.procs["101"].stdin, []byte("payload")) {
 		t.Errorf("detach stdin = %q, want payload", p.procs["101"].stdin)
 	}
-	if len(p.procs["101"].cmd) < 6 || !strings.Contains(p.procs["101"].cmd[5], `exec 'echo' 'hi'`) {
+	if len(p.procs["101"].cmd) < 6 || !strings.Contains(p.procs["101"].cmd[5], `exec echo hi`) {
 		t.Errorf("detach cmd = %q, want quoted argv inside $dir/run", p.procs["101"].cmd)
 	}
-	wantEvents := []string{"extend:box-1:6h0m0s", "detach:box-1:101", "attach:box-1:101:0"}
+	wantEvents := make([]string, 0, 4)
+	wantEvents = append(wantEvents, "extend:box-1:6h0m0s", "detach:box-1:101", "attach:box-1:101:0")
 	if !slices.Equal(p.events, wantEvents) {
 		t.Errorf("events = %v, want %v", p.events, wantEvents)
 	}

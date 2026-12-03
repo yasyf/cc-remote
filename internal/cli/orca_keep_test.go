@@ -659,6 +659,7 @@ func TestKeepExtendsKeptWorkspaceTTL(t *testing.T) {
 		"provider: boat\n" +
 		"profile: lean\n" +
 		"state_dir: " + string(stateDir) + "\n" +
+		"providers:\n  boat: {}\n" +
 		"workspace_dirs:\n  boat: /home/user\n" +
 		"profiles:\n  lean:\n    checkout: shallow\n    machine:\n      boat: { image: cc-remote-lean-0123456789abcdef, size: large }\n" +
 		"inventory: ./inventory.yaml\n"

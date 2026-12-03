@@ -1723,6 +1723,7 @@ func TestBoatPoolFillSuspendsSpares(t *testing.T) {
 		"provider: boat\n" +
 		"profile: lean\n" +
 		"state_dir: " + filepath.Join(dir, "state") + "\n" +
+		"providers:\n  boat: {}\n" +
 		"workspace_dirs:\n  boat: /home/user\n" +
 		"orca:\n  pool: { ready: 1 }\n" +
 		"profiles:\n  lean:\n    checkout: shallow\n    machine:\n      boat: { image: " + snapshot + ", size: large }\n" +

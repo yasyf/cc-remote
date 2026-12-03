@@ -429,10 +429,11 @@ func (f *fakeServer) handleGetSandbox(w http.ResponseWriter, id string) {
 	}
 	if box.hydratePolls > 0 {
 		box.hydratePolls--
-		if box.hydratePolls == 1 {
+		switch box.hydratePolls {
+		case 1:
 			box.state = "ready"
 			box.hydrated = false
-		} else if box.hydratePolls == 0 {
+		case 0:
 			box.state = "ready"
 			box.hydrated = true
 		}
@@ -543,7 +544,7 @@ func (f *fakeServer) handleSSHKey(w http.ResponseWriter, r *http.Request, id str
 		writeErr(w, http.StatusNotFound, "not_found", "missing sandbox")
 		return
 	}
-	box.authorized[strings.TrimSpace(body.Key)] = true
+	box.authorized[strings.Join(strings.Fields(body.Key)[:2], " ")] = true
 	resp := map[string]any{
 		"ok":        true,
 		"success":   true,
