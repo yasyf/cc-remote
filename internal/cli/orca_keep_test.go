@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -255,6 +256,26 @@ func TestKeepTicksEachKeptTaskOnItsOwnSoAHungReopenHoldsUpNoOtherForward(t *test
 	within := reopenWithin
 	reopenWithin = 3 * time.Second
 	t.Cleanup(func() { reopenWithin = within })
+	hungStarted := make(chan struct{})
+	var startedOnce sync.Once
+	expireHung := make(chan struct{})
+	origTimeout := withReopenTimeout
+	withReopenTimeout = func(ctx context.Context, workspace string, d time.Duration) (context.Context, context.CancelFunc) {
+		if workspace != "lane-hung" {
+			return context.WithTimeout(ctx, d)
+		}
+		cctx, cancel := context.WithCancel(ctx)
+		startedOnce.Do(func() { close(hungStarted) })
+		go func() {
+			select {
+			case <-expireHung:
+				cancel()
+			case <-cctx.Done():
+			}
+		}()
+		return cctx, cancel
+	}
+	t.Cleanup(func() { withReopenTimeout = origTimeout })
 	w := newWarmPool(t)
 	opened := stubForwards(t, []string{"lane-hung"}, nil)
 	standInKeeper(t)
@@ -277,6 +298,12 @@ func TestKeepTicksEachKeptTaskOnItsOwnSoAHungReopenHoldsUpNoOtherForward(t *test
 	if took := eventually(t, 30*time.Second, "lane-next's reopen", func() bool { return slices.Contains(opened(), "lane-next") }); took >= reopenWithin {
 		t.Errorf("lane-next's forward opened after %s, behind lane-hung's reopen and its %s deadline; want it on its own tick", took, reopenWithin)
 	}
+	select {
+	case <-hungStarted:
+	case <-t.Context().Done():
+		t.Fatal("lane-hung did not start its reopen")
+	}
+	close(expireHung)
 	eventually(t, 30*time.Second, "a log line naming lane-hung's reopen and its deadline", func() bool {
 		return strings.Contains(logged(), "workspace=lane-hung") && strings.Contains(logged(), "did not finish within 3s")
 	})

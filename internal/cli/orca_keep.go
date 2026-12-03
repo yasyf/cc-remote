@@ -34,10 +34,13 @@ const (
 )
 
 var (
-	keepEvery    = 30 * time.Second
-	reopenWithin = 2 * time.Minute
-	answerWithin = time.Minute
-	storageGone  = 10 * time.Minute
+	keepEvery         = 30 * time.Second
+	reopenWithin      = 2 * time.Minute
+	answerWithin      = time.Minute
+	storageGone       = 10 * time.Minute
+	withReopenTimeout = func(ctx context.Context, _ string, within time.Duration) (context.Context, context.CancelFunc) {
+		return context.WithTimeout(ctx, within)
+	}
 )
 
 type (
@@ -571,7 +574,7 @@ func reopenForward(ctx context.Context, dir state.Dir, held *proxies, task *orca
 	if task.proxied() {
 		return false, held.failure(task.Workspace)
 	}
-	ctx, cancel := context.WithTimeout(ctx, reopenWithin)
+	ctx, cancel := withReopenTimeout(ctx, task.Workspace, reopenWithin)
 	defer cancel()
 	if task.Forward.up(ctx) {
 		return false, nil
