@@ -186,8 +186,12 @@ Leave a finished task's workspace running.
 A Sprites recipe cannot sleep its machine. Its `suspend` fails and leaves the
 Sprite running, and the Sprite stays active while any connection holds it.
 `Delete Worktree` is the only card action that frees a Sprite. A Boat recipe
-supports `Sleep` (stopping the sandbox) and `Wake` (resuming it); `cc-remote prompt`
-can also address Boat's native agent server directly on a running Boat sandbox.
+supports `Sleep` (stopping the sandbox) and `Wake` (resuming it); Boat workspace
+creates pass `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` from `orca.keys` into the
+sandbox environment (with `noEnv: true` still keeping account secrets out) so
+`cc-remote prompt` can address Boat's native agent server directly on a running
+Boat sandbox. Workspaces created before this change need to be recreated to
+receive those keys.
 
 After an authorized delete, check that Orca kept nothing on that host:
 
