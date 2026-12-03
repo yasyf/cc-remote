@@ -126,6 +126,7 @@ type view struct {
 	Natives           []native
 	Closure           *closureView
 	ManagedSystemBins []string
+	CodexHooks        bool
 	SystemLinks       []string
 	UserSystemLinks   []systemLink
 }
@@ -156,6 +157,7 @@ func newView(inv Inventory, profile string, managedSystemBins ...string) view {
 		Natives:           natives(inv),
 		Closure:           closure(inv),
 		ManagedSystemBins: slices.Clone(managedSystemBins),
+		CodexHooks:        codexHooks(inv, tools),
 		SystemLinks:       systemLinks(inv, managedSystemBins),
 		UserSystemLinks:   userSystemLinks(inv, managedSystemBins),
 	}
@@ -278,9 +280,11 @@ func homeTrees(inv Inventory, tools []Artifact, cur *Cursor) []tree {
 		trees = append(trees,
 			tree{exposeLink, required, ".cache/codex-runtimes/codex-primary-runtime"},
 			tree{exposeCopy, required, ".codex/config.toml"},
-			tree{exposeCopy, optional, ".codex/hooks.json"},
 			tree{exposeCopy, required, ".codex/plugins/cache/openai-primary-runtime"},
 		)
+	}
+	if codexHooks(inv, tools) {
+		trees = append(trees, tree{exposeCopy, optional, ".codex/hooks.json"})
 	}
 	if inv.CaptainHook != nil {
 		trees = append(trees, tree{exposeChildren, required, ".daemonkit/tools/capt-hook/" + inv.CaptainHook.Version})
@@ -289,6 +293,10 @@ func homeTrees(inv Inventory, tools []Artifact, cur *Cursor) []tree {
 		trees = append(trees, tree{exposeLink, optional, ".local/share/uv/python"})
 	}
 	return trees
+}
+
+func codexHooks(inv Inventory, tools []Artifact) bool {
+	return inv.CodexRuntime != nil || inv.provides("codex") || providesIn(tools, "codex")
 }
 
 func homeLayers(inv Inventory, tools []Artifact) []string {

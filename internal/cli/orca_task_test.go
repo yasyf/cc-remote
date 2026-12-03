@@ -1692,3 +1692,23 @@ func TestTranscriptScriptWritesTheSessionWhereClaudeResumesIt(t *testing.T) {
 		})
 	}
 }
+
+type hydratingProvider struct {
+	*providertest.Fake
+	err error
+}
+
+func (p hydratingProvider) WaitHydrated(context.Context, string) error { return p.err }
+
+func TestOrcaRuntimeStartWaitsForTheMachineToHydrate(t *testing.T) {
+	fake := &providertest.Fake{}
+	session := &workspace.Session{Config: &config.Config{}, Provider: hydratingProvider{Fake: fake, err: errors.New("lazy pages still loading")}}
+	driver := orcaDriver{log: slog.New(slog.DiscardHandler)}
+	_, _, err := driver.startOn(t.Context(), session, "task-a", orca.Runtime{Port: 7001}, 7001)
+	if err == nil || !strings.Contains(err.Error(), "lazy pages still loading") {
+		t.Fatalf("startOn = %v, want the hydration error", err)
+	}
+	if got := fake.Calls(); len(got) != 0 {
+		t.Errorf("provider calls before hydration = %q", got)
+	}
+}

@@ -621,9 +621,12 @@ pack_native() {
   pack_once "$runner"
 }
 
-{{- if and .CodexRuntime .HomeTrees}}
+{{- if and .CodexHooks .HomeTrees}}
 
 {{template "captain-codex-helpers" .}}
+{{- end}}
+
+{{- if and .CodexRuntime .HomeTrees}}
 
 check_codex_config() {
   python3 - "$1" <<'PY'
@@ -647,6 +650,9 @@ def check(table):
 check(config)
 PY
 }
+{{- end}}
+
+{{- if and .CodexHooks .HomeTrees}}
 
 pack_codex_hooks() {
   local pin id version root command staged="$tmp_dir/home$user_home/.codex/hooks.json"

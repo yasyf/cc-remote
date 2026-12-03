@@ -47,6 +47,7 @@ var (
 	_ providers.Detacher = (*Provider)(nil)
 	_ providers.Extender = (*Provider)(nil)
 	_ providers.Tunneler = (*Provider)(nil)
+	_ providers.Hydrator = (*Provider)(nil)
 
 	validSizes   = []string{"small", "default", "large", "xlarge"}
 	snapshotName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -317,7 +318,7 @@ func (p *Provider) SaveSnapshot(ctx context.Context, sandboxID, name string) (Sa
 	if !snapshotName.MatchString(name) {
 		return SavedSnapshot{}, fmt.Errorf("boat snapshot name %q must be 1 to 63 lowercase letters, digits, and hyphens starting with a letter or digit", name)
 	}
-	if err := p.waitHydrated(ctx, sandboxID); err != nil {
+	if err := p.WaitHydrated(ctx, sandboxID); err != nil {
 		return SavedSnapshot{}, err
 	}
 	body := struct {
@@ -522,7 +523,7 @@ func (p *Provider) waitArchived(ctx context.Context, id string) error {
 	}
 }
 
-func (p *Provider) waitHydrated(ctx context.Context, id string) error {
+func (p *Provider) WaitHydrated(ctx context.Context, id string) error {
 	box, err := p.getSandbox(ctx, id)
 	if err != nil {
 		return err

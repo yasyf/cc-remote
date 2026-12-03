@@ -39,6 +39,10 @@ type Extender interface {
 	Extend(ctx context.Context, id string, by time.Duration) (time.Time, error)
 }
 
+type Hydrator interface {
+	WaitHydrated(ctx context.Context, id string) error
+}
+
 type StorageChecker interface {
 	CheckStorage(ctx context.Context, id string) error
 }

@@ -180,6 +180,21 @@ func TestRenderScopesProfileTools(t *testing.T) {
 	}
 }
 
+func TestRenderInstallsCodexHooksWithoutACodexRuntime(t *testing.T) {
+	inventory := validInventory()
+	inventory.CodexRuntime = nil
+	scripts, err := Render(inventory, "agents")
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	if !bytes.Contains(scripts.Plugins, []byte("\n  install_codex_hooks\n")) {
+		t.Error("plugins.sh skips the Codex hooks install when the inventory pins no Codex runtime")
+	}
+	if !bytes.Contains(scripts.ProvisionScript, []byte("\npack_codex_hooks() {")) {
+		t.Error("provision.sh packs no Codex hooks when the inventory pins no Codex runtime")
+	}
+}
+
 func TestRenderPluginsServicesAndEnv(t *testing.T) {
 	scripts, err := Render(validInventory(), "agents")
 	if err != nil {
@@ -249,8 +264,8 @@ func TestRenderExposesPayloadTrees(t *testing.T) {
   pack_path required "$user_home/"'.claude/settings.json'
   pack_path required "$user_home/"'.cache/codex-runtimes/codex-primary-runtime'
   pack_path required "$user_home/"'.codex/config.toml'
-  pack_codex_hooks
   pack_path required "$user_home/"'.codex/plugins/cache/openai-primary-runtime'
+  pack_codex_hooks
   pack_path required "$user_home/"'.daemonkit/tools/capt-hook/1.0.0'
   pack_path optional "$user_home/"'.local/share/uv/python'
   pack_native "$user_home/"'.claude/plugins/cache/market/hooks/1.0.0' 'bin/hooks'
@@ -273,8 +288,8 @@ func TestRenderExposesPayloadTrees(t *testing.T) {
     expose copy required "$HOME/"'.claude/settings.json'
     expose link required "$HOME/"'.cache/codex-runtimes/codex-primary-runtime'
     expose copy required "$HOME/"'.codex/config.toml'
-    expose copy optional "$HOME/"'.codex/hooks.json'
     expose copy required "$HOME/"'.codex/plugins/cache/openai-primary-runtime'
+    expose copy optional "$HOME/"'.codex/hooks.json'
     expose children required "$HOME/"'.daemonkit/tools/capt-hook/1.0.0'
     expose link optional "$HOME/"'.local/share/uv/python'
     native_home
