@@ -296,7 +296,7 @@ func homeTrees(inv Inventory, tools []Artifact, cur *Cursor) []tree {
 }
 
 func codexHooks(inv Inventory, tools []Artifact) bool {
-	return inv.provides("codex") || providesIn(tools, "codex")
+	return inv.CodexRuntime != nil || inv.provides("codex") || providesIn(tools, "codex")
 }
 
 func homeLayers(inv Inventory, tools []Artifact) []string {

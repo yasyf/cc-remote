@@ -1132,6 +1132,11 @@ func (d orcaDriver) boot(ctx context.Context, session *workspace.Session, retain
 func (d orcaDriver) startOn(ctx context.Context, session *workspace.Session, machine string, runtime orca.Runtime, port int) (orca.Ready, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, runtimeStartWithin)
 	defer cancel()
+	if hydrator, ok := session.Provider.(providers.Hydrator); ok {
+		if err := hydrator.WaitHydrated(ctx, machine); err != nil {
+			return orca.Ready{}, "", fmt.Errorf("waiting for %s to hydrate before the Orca runtime starts: %w", machine, err)
+		}
+	}
 	result, err := session.Provider.Exec(ctx, machine, []string{"sh", "-c", runtime.EnsureScript()}, nil)
 	if err != nil {
 		return orca.Ready{}, "", err
