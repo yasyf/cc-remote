@@ -8,12 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
 
-	"github.com/yasyf/cc-remote/internal/awskey"
 	"github.com/yasyf/cc-remote/internal/frontends/orca"
+	"github.com/yasyf/cc-remote/internal/keys"
 	"github.com/yasyf/cc-remote/internal/state"
 )
 
@@ -25,26 +24,11 @@ type heldEnv struct {
 }
 
 func keyOutput(ctx context.Context, dir state.Dir, command []string) ([]byte, error) {
-	if native, ok := awskey.Parse(command); ok {
-		return awskey.NewStore(dir.AWSSessions(), renewBefore).Output(ctx, native)
-	}
-	return exec.CommandContext(ctx, command[0], command[1:]...).Output()
+	return keys.Output(ctx, dir, command)
 }
 
 func captureKey(ctx context.Context, dir state.Dir, command []string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, keyTimeout)
-	defer cancel()
-	out, err := keyOutput(ctx, dir, command)
-	if err != nil {
-		clear(out)
-		return nil, fmt.Errorf("key command %s: %w", strings.Join(command, " "), err)
-	}
-	key := bytes.TrimSpace(out)
-	if len(key) == 0 || bytes.ContainsAny(key, "\r\n") {
-		clear(out)
-		return nil, fmt.Errorf("key command %s must print exactly one non-empty line", strings.Join(command, " "))
-	}
-	return key, nil
+	return keys.Capture(ctx, dir, command)
 }
 
 func captureEnv(ctx context.Context, dir state.Dir, command []string) ([]byte, error) {

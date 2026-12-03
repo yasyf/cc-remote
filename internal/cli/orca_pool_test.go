@@ -1702,6 +1702,19 @@ func TestWarmRefusesWhatThePoolCannotKeep(t *testing.T) {
 	}
 }
 
+type specRecorder struct {
+	*providertest.Fake
+	mu    sync.Mutex
+	specs []providers.Spec
+}
+
+func (r *specRecorder) Create(ctx context.Context, spec providers.Spec) (providers.Machine, error) {
+	r.mu.Lock()
+	r.specs = append(r.specs, spec)
+	r.mu.Unlock()
+	return r.Fake.Create(ctx, spec)
+}
+
 func TestBoatPoolFillSuspendsSpares(t *testing.T) {
 	dir := t.TempDir()
 	invPath := filepath.Join(dir, "inventory.yaml")
@@ -1717,6 +1730,16 @@ func TestBoatPoolFillSuspendsSpares(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot := images.SnapshotName("lean", scripts.Fingerprint())
+	antSecret := "sk-ant-pool-sentinel"
+	oaiSecret := "sk-oai-pool-sentinel"
+	antScript := filepath.Join(dir, "anthropic")
+	oaiScript := filepath.Join(dir, "openai")
+	if err := os.WriteFile(antScript, []byte("#!/bin/sh\nprintf '"+antSecret+"\\n'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oaiScript, []byte("#!/bin/sh\nprintf '"+oaiSecret+"\\n'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	cfgPath := filepath.Join(dir, "config.yaml")
 	body := "repository: https://github.com/example/app\n" +
 		"ref: main\n" +
@@ -1725,7 +1748,7 @@ func TestBoatPoolFillSuspendsSpares(t *testing.T) {
 		"state_dir: " + filepath.Join(dir, "state") + "\n" +
 		"providers:\n  boat: {}\n" +
 		"workspace_dirs:\n  boat: /home/user\n" +
-		"orca:\n  pool: { ready: 1 }\n" +
+		"orca:\n  pool: { ready: 1 }\n  keys:\n    anthropic: [" + antScript + "]\n    openai: [" + oaiScript + "]\n" +
 		"profiles:\n  lean:\n    checkout: shallow\n    machine:\n      boat: { image: " + snapshot + ", size: large }\n" +
 		"inventory: ./inventory.yaml\n"
 	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
@@ -1735,11 +1758,13 @@ func TestBoatPoolFillSuspendsSpares(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fake := &providertest.Fake{
-		Facts: providers.Traits{
-			TailnetMode: providers.TailnetKernel,
-			Supervisor:  providers.SupervisorSystemd,
-			Platform:    "linux/amd64",
+	fake := &specRecorder{
+		Fake: &providertest.Fake{
+			Facts: providers.Traits{
+				TailnetMode: providers.TailnetKernel,
+				Supervisor:  providers.SupervisorSystemd,
+				Platform:    "linux/amd64",
+			},
 		},
 	}
 	session, err := workspace.Open(cfg, fake, boat.Name, "lean", platform(fake.Traits()))
@@ -1755,6 +1780,23 @@ func TestBoatPoolFillSuspendsSpares(t *testing.T) {
 	}
 	if len(fill.Created) != 1 {
 		t.Fatalf("fill.Created = %v, want 1 spare", fill.Created)
+	}
+	if len(fake.specs) != 1 {
+		t.Fatalf("boat spare creates = %d, want 1", len(fake.specs))
+	}
+	if len(fake.specs[0].Env) != 2 || fake.specs[0].Env["ANTHROPIC_API_KEY"] != antSecret || fake.specs[0].Env["OPENAI_API_KEY"] != oaiSecret {
+		t.Fatalf("boat spare create did not receive both agent keys in Spec.Env (envCount=%d)", len(fake.specs[0].Env))
+	}
+	for _, path := range []string{session.State.Workspace(fill.Created[0]), session.State.Pool(fill.Created[0])} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, secret := range []string{antSecret, oaiSecret} {
+			if strings.Contains(string(raw), secret) {
+				t.Errorf("state file %s leaked a key value", path)
+			}
+		}
 	}
 	record, err := session.Recorded(fill.Created[0])
 	if err != nil {

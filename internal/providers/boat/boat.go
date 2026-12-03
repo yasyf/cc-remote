@@ -261,6 +261,7 @@ func (p *Provider) Create(ctx context.Context, spec providers.Spec) (providers.M
 		FailFast:   true,
 		Monitoring: &monitoring,
 		NoEnv:      true,
+		Env:        maps.Clone(spec.Env),
 	}
 	return p.createAndWait(ctx, req, spec.Allocated)
 }

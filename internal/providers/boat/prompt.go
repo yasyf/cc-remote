@@ -70,7 +70,7 @@ func (p *Provider) Prompt(ctx context.Context, id string, req PromptRequest) (Pr
 	err := p.doJSON(ctx, http.MethodPost, "/sandboxes/"+url.PathEscape(id)+"/prompt", nil, req, &out)
 	var status *StatusError
 	if errors.As(err, &status) && status.Status == http.StatusConflict && status.Code == "provider_not_configured" {
-		return PromptResponse{}, fmt.Errorf("boat sandbox %s has no credentials for agent provider %q (%s); configure ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN, or OPENAI_API_KEY in the sandbox env at create", id, req.Provider, status.Message)
+		return PromptResponse{}, fmt.Errorf("boat sandbox %s has no credentials for agent provider %q (%s); recreate the workspace so it gets the keys from orca.keys at create", id, req.Provider, status.Message)
 	}
 	if err != nil {
 		return PromptResponse{}, mapSandboxNotFound(id, "prompt", err)

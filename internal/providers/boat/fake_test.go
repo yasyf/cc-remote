@@ -1115,6 +1115,9 @@ func TestCreateRetriesFailFastAndRateLimitAndPollsReadiness(t *testing.T) {
 	if noEnv, _ := f.createReqs[2]["noEnv"].(bool); !noEnv {
 		t.Errorf("noEnv = %v, want true", f.createReqs[2]["noEnv"])
 	}
+	if _, hasEnv := f.createReqs[2]["env"]; hasEnv {
+		t.Error("Create with no Spec.Env sent env")
+	}
 	if f.idempotencyKeys[0] == "" || f.idempotencyKeys[1] == f.idempotencyKeys[2] {
 		t.Errorf("idempotency keys = %q, want non-empty and fresh on failFast retry", f.idempotencyKeys)
 	}
@@ -1231,12 +1234,47 @@ func TestCreateFreshAndSaveSnapshot(t *testing.T) {
 	if _, hasFrom := f.createReqs[0]["from"]; hasFrom {
 		t.Errorf("CreateFresh sent from: %v", f.createReqs[0])
 	}
+	if noEnv, _ := f.createReqs[0]["noEnv"].(bool); !noEnv {
+		t.Errorf("CreateFresh noEnv = %v, want true", f.createReqs[0]["noEnv"])
+	}
+	if _, hasEnv := f.createReqs[0]["env"]; hasEnv {
+		t.Error("CreateFresh sent env, want none")
+	}
 	snap, err := p.SaveSnapshot(t.Context(), machine.ID, "cc-remote-lean-0123456789abcdef")
 	if err != nil {
 		t.Fatalf("SaveSnapshot = %v", err)
 	}
 	if snap.Status != "ready" || snap.Name != "cc-remote-lean-0123456789abcdef" {
 		t.Errorf("snapshot = %+v, want ready", snap)
+	}
+}
+
+func TestCreateSendsSpecEnvWithNoEnv(t *testing.T) {
+	f := newFakeServer(t)
+	p, _ := f.provider(t)
+	want := map[string]string{
+		"ANTHROPIC_API_KEY": "sk-ant-boat-fake",
+		"OPENAI_API_KEY":    "sk-oai-boat-fake",
+	}
+	if _, err := p.Create(t.Context(), providers.Spec{
+		Name:  "alpha",
+		Image: "cc-remote-lean-0123456789abcdef",
+		Size:  "large",
+		Env:   want,
+	}); err != nil {
+		t.Fatalf("Create = %v", err)
+	}
+	if noEnv, _ := f.createReqs[0]["noEnv"].(bool); !noEnv {
+		t.Errorf("noEnv = %v, want true", f.createReqs[0]["noEnv"])
+	}
+	got, ok := f.createReqs[0]["env"].(map[string]any)
+	if !ok || len(got) != len(want) {
+		t.Fatalf("create request env key count = %d (present=%t), want %d", len(got), ok, len(want))
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("create request env[%s] did not match expected value", k)
+		}
 	}
 }
 
@@ -1272,8 +1310,8 @@ func TestPromptStreamsAndResumesCursor(t *testing.T) {
 	f.mu.Lock()
 	f.prompt409 = true
 	f.mu.Unlock()
-	if _, err := p.Prompt(t.Context(), machine.ID, boat.PromptRequest{Prompt: "hi", Provider: "claude"}); err == nil || !strings.Contains(err.Error(), "ANTHROPIC_API_KEY") {
-		t.Errorf("Prompt(409) = %v, want credential guidance", err)
+	if _, err := p.Prompt(t.Context(), machine.ID, boat.PromptRequest{Prompt: "hi", Provider: "claude"}); err == nil || !strings.Contains(err.Error(), "recreate the workspace") {
+		t.Errorf("Prompt(409) = %v, want recreate guidance", err)
 	}
 }
 

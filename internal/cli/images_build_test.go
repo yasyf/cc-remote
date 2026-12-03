@@ -159,6 +159,7 @@ links: [claude, codex]
 		var savedName string
 		var destroyed bool
 		var createFrom string
+		var createHasEnv bool
 		var sandboxPolls int
 		var savedHydrated bool
 		uploads := map[string]string{}
@@ -171,13 +172,13 @@ links: [claude, codex]
 			w.Header().Set("Content-Type", "application/json")
 			switch {
 			case r.Method == http.MethodPost && r.URL.Path == "/sandboxes":
-				var body struct {
-					From string `json:"from"`
-					Type string `json:"type"`
-				}
-				_ = json.NewDecoder(r.Body).Decode(&body)
+				var raw map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&raw)
+				from, _ := raw["from"].(string)
+				_, hasEnv := raw["env"]
 				mu.Lock()
-				createFrom = body.From
+				createFrom = from
+				createHasEnv = hasEnv
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"sandbox": map[string]any{"id": "sb_build", "name": "build", "state": "ready", "hydrated": false},
@@ -298,10 +299,13 @@ links: [claude, codex]
 		var out bytes.Buffer
 		runErr := buildBoatSnapshot(t.Context(), cfg, p, "lean", helperFile, &out, io.Discard)
 		mu.Lock()
-		gotFrom, gotCmds, gotUploaded, gotSaved, gotHydrated, gotDestroyed := createFrom, slices.Clone(cmds), maps.Clone(uploaded), savedName, savedHydrated, destroyed
+		gotFrom, gotHasEnv, gotCmds, gotUploaded, gotSaved, gotHydrated, gotDestroyed := createFrom, createHasEnv, slices.Clone(cmds), maps.Clone(uploaded), savedName, savedHydrated, destroyed
 		mu.Unlock()
 		if gotFrom != "" {
 			t.Errorf("CreateFresh sent from=%q, want empty", gotFrom)
+		}
+		if gotHasEnv {
+			t.Error("CreateFresh sent env, want none")
 		}
 		return gotCmds, gotUploaded, gotSaved, gotHydrated, gotDestroyed, out.String(), runErr
 	}
