@@ -238,6 +238,9 @@ func readAttachStream(body io.Reader, stdoutOffset, stderrOffset *int, stdout io
 		if len(trimmed) > 0 {
 			var frame commandAttachFrame
 			if err := json.Unmarshal(trimmed, &frame); err != nil {
+				if errors.Is(readErr, io.ErrUnexpectedEOF) {
+					return 0, false, progressed, nil
+				}
 				return 0, false, progressed, fmt.Errorf("decode boat attach frame: %w", err)
 			}
 			switch frame.Type {
@@ -285,7 +288,7 @@ func readAttachStream(body io.Reader, stdoutOffset, stderrOffset *int, stdout io
 				return 0, false, progressed, fmt.Errorf("boat attach error (%s): %s", frame.Error, frame.Message)
 			}
 		}
-		if errors.Is(readErr, io.EOF) {
+		if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
 			return 0, false, progressed, nil
 		}
 		if readErr != nil {

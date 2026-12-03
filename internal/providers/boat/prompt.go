@@ -102,6 +102,9 @@ func readPromptStream(body io.Reader, cursor *string, onFrame func(PromptFrame) 
 		if len(trimmed) > 0 {
 			var frame PromptFrame
 			if err := json.Unmarshal(trimmed, &frame); err != nil {
+				if errors.Is(readErr, io.ErrUnexpectedEOF) {
+					return false, progressed, nil
+				}
 				return false, progressed, fmt.Errorf("decode boat prompt frame: %w", err)
 			}
 			frame.Raw = bytes.Clone(trimmed)
@@ -122,7 +125,7 @@ func readPromptStream(body io.Reader, cursor *string, onFrame func(PromptFrame) 
 				}
 			}
 		}
-		if errors.Is(readErr, io.EOF) {
+		if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
 			return false, progressed, nil
 		}
 		if readErr != nil {
