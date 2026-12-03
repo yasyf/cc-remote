@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -75,6 +76,7 @@ func TestBoatCreateRefusesMismatchedSnapshotAndExtendsDeadline(t *testing.T) {
 		return cfg
 	}
 
+	var ranMu sync.Mutex
 	var ran []string
 	base := &providertest.Fake{
 		Facts: providers.Traits{
@@ -83,7 +85,9 @@ func TestBoatCreateRefusesMismatchedSnapshotAndExtendsDeadline(t *testing.T) {
 			Platform:    "linux/amd64",
 		},
 		Handle: func(_ string, cmd []string, _ []byte) providers.Result {
+			ranMu.Lock()
 			ran = append(ran, strings.Join(cmd, " "))
+			ranMu.Unlock()
 			return providers.Result{}
 		},
 	}
@@ -97,6 +101,7 @@ func TestBoatCreateRefusesMismatchedSnapshotAndExtendsDeadline(t *testing.T) {
 	}
 	badSession.Log = slog.New(slog.DiscardHandler)
 	badSession.Stderr = io.Discard
+	badSession.Token = func(context.Context) (string, error) { return "test-token", nil }
 	if _, err := badSession.Create(t.Context(), "ws-bad", Source{Ref: "main"}); err == nil || !strings.Contains(err.Error(), wantSnapshot) {
 		t.Fatalf("Create with mismatched snapshot = %v, want %q named", err, wantSnapshot)
 	}
@@ -110,6 +115,7 @@ func TestBoatCreateRefusesMismatchedSnapshotAndExtendsDeadline(t *testing.T) {
 	}
 	goodSession.Log = slog.New(slog.DiscardHandler)
 	goodSession.Stderr = io.Discard
+	goodSession.Token = func(context.Context) (string, error) { return "test-token", nil }
 	if _, err := goodSession.Create(t.Context(), "ws-good", Source{Ref: "main"}); err != nil {
 		t.Fatalf("Create with matching snapshot = %v", err)
 	}

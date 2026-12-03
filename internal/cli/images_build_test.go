@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -221,9 +220,9 @@ system:
 		if err != nil {
 			t.Fatal(err)
 		}
-		p.BaseURL = srv.URL
-		p.HTTP = srv.Client()
-		p.Token = func(context.Context) (string, error) { return "boat_test", nil }
+		p.Base = srv.URL
+		p.Client = srv.Client()
+		p.Token = func() (string, error) { return "boat_test", nil }
 		p.After = func(time.Duration) <-chan time.Time {
 			ch := make(chan time.Time, 1)
 			ch <- time.Now()
@@ -232,10 +231,13 @@ system:
 
 		var out bytes.Buffer
 		runErr := buildBoatSnapshot(t.Context(), cfg, p, "lean", helperFile, &out, io.Discard)
-		if createFrom != "" {
-			t.Errorf("CreateFresh sent from=%q, want empty", createFrom)
+		mu.Lock()
+		gotFrom, gotCmds, gotSaved, gotDestroyed := createFrom, slices.Clone(cmds), savedName, destroyed
+		mu.Unlock()
+		if gotFrom != "" {
+			t.Errorf("CreateFresh sent from=%q, want empty", gotFrom)
 		}
-		return cmds, savedName, destroyed, out.String(), runErr
+		return gotCmds, gotSaved, gotDestroyed, out.String(), runErr
 	}
 
 	cmds, saved, destroyed, stdout, err := runCase(t, false)

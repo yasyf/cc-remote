@@ -77,7 +77,6 @@ type fakePrompt struct {
 }
 
 type fakeServer struct {
-	t      *testing.T
 	server *httptest.Server
 
 	mu              sync.Mutex
@@ -107,7 +106,6 @@ type fakeServer struct {
 func newFakeServer(t *testing.T) *fakeServer {
 	t.Helper()
 	f := &fakeServer{
-		t:         t,
 		token:     "boat_test_token",
 		now:       time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC),
 		sandboxes: map[string]*fakeSandbox{},
@@ -215,15 +213,14 @@ func (f *fakeServer) handleSSHConn(conn net.Conn) {
 	}
 }
 
-func newHostKey(t *testing.T) (ssh.Signer, string) {
-	t.Helper()
+func newHostKey() (ssh.Signer, string) {
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		t.Fatal(err)
+		panic(err)
 	}
 	signer, err := ssh.NewSignerFromKey(priv)
 	if err != nil {
-		t.Fatal(err)
+		panic(err)
 	}
 	return signer, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
 }
@@ -390,7 +387,7 @@ func (f *fakeServer) handleCreateSandbox(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
-	signer, hostKey := newHostKey(f.t)
+	signer, hostKey := newHostKey()
 	state := "ready"
 	hydrated := true
 	if f.hydratePolls > 0 {
@@ -523,7 +520,7 @@ func (f *fakeServer) handleResumeSandbox(w http.ResponseWriter, id string) {
 		writeErr(w, http.StatusNotFound, "not_found", "missing sandbox")
 		return
 	}
-	signer, hostKey := newHostKey(f.t)
+	signer, hostKey := newHostKey()
 	box.hostSigner = signer
 	box.hostKey = hostKey
 	box.state = "ready"

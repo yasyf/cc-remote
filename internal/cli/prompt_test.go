@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -29,8 +28,10 @@ func TestPromptStreamsDeltasJSONAndResumesDroppedStream(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sb_1/prompt":
+			var decoded boat.PromptRequest
+			_ = json.NewDecoder(r.Body).Decode(&decoded)
 			mu.Lock()
-			_ = json.NewDecoder(r.Body).Decode(&gotReq)
+			gotReq = decoded
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusAccepted)
@@ -61,9 +62,9 @@ func TestPromptStreamsDeltasJSONAndResumesDroppedStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.BaseURL = srv.URL
-	p.HTTP = srv.Client()
-	p.Token = func(context.Context) (string, error) { return "boat_test", nil }
+	p.Base = srv.URL
+	p.Client = srv.Client()
+	p.Token = func() (string, error) { return "boat_test", nil }
 	p.After = func(time.Duration) <-chan time.Time {
 		ch := make(chan time.Time, 1)
 		ch <- time.Now()

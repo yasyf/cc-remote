@@ -1349,6 +1349,7 @@ func (s *Session) Reuse(ctx context.Context, name string, source Source) (*Resul
 	if err := s.wake(ctx, record.Machine); err != nil {
 		return nil, err
 	}
+	s.refreshDeadline(ctx, record)
 	if err := s.toolsReady(ctx, record); err != nil {
 		return nil, err
 	}
@@ -1414,16 +1415,20 @@ func (s *Session) deliver(ctx context.Context, record *Record) (*Result, error) 
 	return result, s.save(record)
 }
 
+func (s *Session) refreshDeadline(ctx context.Context, record *Record) {
+	if record.Compute == nil && !record.Deadline.IsZero() {
+		if refreshed, err := s.Provider.Get(ctx, record.Machine); err == nil && !refreshed.Deadline.IsZero() {
+			record.Deadline = refreshed.Deadline
+		}
+	}
+}
+
 func (s *Session) reopen(ctx context.Context, record *Record) error {
 	machine := record.Machine
 	if err := s.wake(ctx, machine); err != nil {
 		return err
 	}
-	if record.Compute == nil && !record.Deadline.IsZero() {
-		if refreshed, err := s.Provider.Get(ctx, machine); err == nil && !refreshed.Deadline.IsZero() {
-			record.Deadline = refreshed.Deadline
-		}
-	}
+	s.refreshDeadline(ctx, record)
 	if err := s.readyTools(ctx, record); err != nil {
 		return err
 	}

@@ -139,7 +139,7 @@ func TestLimitMemorySystemdWritesDropInAndAppliesRuntimeLimits(t *testing.T) {
 	}
 	script := strings.Replace(limitMemorySystemd, "dir=/etc/systemd/system/user.slice.d\n", "dir="+sliceDir+"\n", 1)
 	env := append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
-	err := Scripts{}.LimitMemorySystemd(context.Background(), func(_ context.Context, argv []string, _ io.Reader) error {
+	err := Scripts{}.LimitMemorySystemd(t.Context(), func(_ context.Context, argv []string, _ io.Reader) error {
 		if want := []string{"sudo", "bash", "-s", "8192", "4096"}; !slices.Equal(argv, want) {
 			t.Errorf("ran %q, want %q", argv, want)
 		}

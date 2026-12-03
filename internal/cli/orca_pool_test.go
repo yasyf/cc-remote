@@ -1747,6 +1747,7 @@ func TestBoatPoolFillSuspendsSpares(t *testing.T) {
 	}
 	session.Log = slog.New(slog.DiscardHandler)
 	session.Stderr = io.Discard
+	session.Token = func(context.Context) (string, error) { return workspacetest.Token, nil }
 	fill, err := openPool(session).fill(t.Context())
 	if err != nil {
 		t.Fatalf("fill = %v", err)
