@@ -113,6 +113,8 @@ func (p *Provider) Traits() providers.Traits {
 	}
 }
 
+func (p *Provider) TTL() time.Duration { return p.Duration }
+
 type instance struct {
 	Name     string                    `json:"name"`
 	Labels   map[string]string         `json:"labels"`

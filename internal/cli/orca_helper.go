@@ -16,6 +16,7 @@ import (
 	"github.com/yasyf/cc-remote/internal/frontends/orca"
 	"github.com/yasyf/cc-remote/internal/images"
 	"github.com/yasyf/cc-remote/internal/providers"
+	"github.com/yasyf/cc-remote/internal/providers/boat"
 	"github.com/yasyf/cc-remote/internal/providers/sprites"
 	"github.com/yasyf/cc-remote/internal/remote"
 	"github.com/yasyf/cc-remote/internal/version"
@@ -137,7 +138,7 @@ type helperAdmission struct {
 
 func selectHelper(session *workspace.Session) (*config.BootstrapHelper, error) {
 	helper := session.Config.Orca.BootstrapHelper
-	if helper == nil || session.Kind != sprites.Name {
+	if helper == nil || (session.Kind != sprites.Name && session.Kind != boat.Name) {
 		return nil, nil
 	}
 	if running := version.String(); helper.Version != running {

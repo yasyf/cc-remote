@@ -41,6 +41,14 @@ type Record struct {
 	Forwards   []Forward                  `json:"forwards,omitempty"`
 	Tailnet    *tailnet.Node              `json:"tailnet,omitempty"`
 	Compute    *providers.ComputeInstance `json:"compute,omitempty"`
+	Deadline   time.Time                  `json:"deadline,omitempty"`
+}
+
+func (r Record) RecordedDeadline() time.Time {
+	if r.Compute != nil && !r.Compute.Deadline.IsZero() {
+		return r.Compute.Deadline
+	}
+	return r.Deadline
 }
 
 type SSH struct {
