@@ -46,6 +46,7 @@ type fakeSandbox struct {
 	hostKey      string
 	sshAddr      string
 	authorized   map[string]bool
+	errMsg       string
 }
 
 type fakeDetached struct {
@@ -98,6 +99,7 @@ type fakeServer struct {
 	rateLimit429      int
 	retryAfterSec     int
 	hydratePolls      int
+	hydrateError      string
 	reconnectOnce     bool
 	reconnected       bool
 	prompt409         bool
@@ -257,7 +259,7 @@ func writeErr(w http.ResponseWriter, status int, code, message string) {
 }
 
 func (f *fakeServer) sandboxJSON(box *fakeSandbox) map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"id":           box.id,
 		"name":         box.name,
 		"state":        box.state,
@@ -268,6 +270,10 @@ func (f *fakeServer) sandboxJSON(box *fakeSandbox) map[string]any {
 		"updatedAt":    box.createdAt,
 		"archiveAfter": box.archiveAfter,
 	}
+	if box.errMsg != "" {
+		out["error"] = box.errMsg
+	}
+	return out
 }
 
 func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
@@ -413,7 +419,7 @@ func (f *fakeServer) handleCreateSandbox(w http.ResponseWriter, r *http.Request)
 	signer, hostKey := newHostKey()
 	state := "ready"
 	hydrated := true
-	if f.hydratePolls > 0 {
+	if f.hydratePolls > 0 || f.hydrateError != "" {
 		state = "provisioning"
 		hydrated = false
 	}
@@ -457,9 +463,17 @@ func (f *fakeServer) handleGetSandbox(w http.ResponseWriter, id string) {
 			box.state = "ready"
 			box.hydrated = false
 		case 0:
-			box.state = "ready"
-			box.hydrated = true
+			if f.hydrateError != "" {
+				box.state = "error"
+				box.errMsg = f.hydrateError
+			} else {
+				box.state = "ready"
+				box.hydrated = true
+			}
 		}
+	} else if f.hydrateError != "" {
+		box.state = "error"
+		box.errMsg = f.hydrateError
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sandbox": f.sandboxJSON(box)})
 }
@@ -1555,5 +1569,49 @@ func TestAttachSurvivesMidFrameEOFAndConnectionResetWithoutGapsOrDuplicates(t *t
 	}
 	if gotAttempts != len(wantOffsets) || !reflect.DeepEqual(gotOffsets, wantOffsets) {
 		t.Errorf("attach attempts = %d, offsets = %v; want %v", gotAttempts, gotOffsets, wantOffsets)
+	}
+}
+
+func TestCreateReadinessFailureReturnsAllocatedID(t *testing.T) {
+	f := newFakeServer(t)
+	f.hydratePolls = 1
+	f.hydrateError = "boot failed"
+	p, _ := f.provider(t)
+
+	var allocatedID string
+	machine, err := p.Create(t.Context(), providers.Spec{
+		Name:  "alpha",
+		Image: "cc-remote-lean-0123456789abcdef",
+		Size:  "large",
+		Allocated: func(_ context.Context, m providers.Machine) error {
+			allocatedID = m.ID
+			return nil
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "boot failed") {
+		t.Fatalf("Create = %v, want boot failed error", err)
+	}
+	if machine.ID == "" || machine.ID != allocatedID {
+		t.Fatalf("machine.ID = %q, allocatedID = %q; want matching non-empty ID", machine.ID, allocatedID)
+	}
+	if err := p.Destroy(t.Context(), machine.ID); err != nil {
+		t.Fatalf("Destroy(%s) = %v", machine.ID, err)
+	}
+
+	f.mu.Lock()
+	f.hydratePolls = 0
+	f.hydrateError = ""
+	f.mu.Unlock()
+	allocErr := errors.New("retain failed")
+	machine, err = p.Create(t.Context(), providers.Spec{
+		Name:  "beta",
+		Image: "cc-remote-lean-0123456789abcdef",
+		Size:  "large",
+		Allocated: func(_ context.Context, _ providers.Machine) error {
+			return allocErr
+		},
+	})
+	if !errors.Is(err, allocErr) || machine.ID == "" {
+		t.Fatalf("Create(alloc fail) = (%+v, %v); want non-empty ID with %v", machine, err, allocErr)
 	}
 }

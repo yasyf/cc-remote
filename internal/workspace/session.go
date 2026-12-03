@@ -452,7 +452,9 @@ func (s *Session) create(ctx context.Context, name string, source Source, labels
 		machine, err = s.Provider.Create(ctx, s.spec(name, labels, s.allocated(record)))
 		return err
 	})
-	record.Machine, record.Compute, record.Deadline = machine.ID, machine.Compute, machine.Deadline
+	if machine.ID != "" {
+		record.Machine, record.Compute, record.Deadline = machine.ID, machine.Compute, machine.Deadline
+	}
 	if created != nil {
 		sourcing.stop()
 		return nil, s.unmade(record, created)

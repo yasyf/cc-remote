@@ -246,10 +246,12 @@ func buildBoatSnapshot(ctx context.Context, cfg *config.Config, provider *boat.P
 	size := cmp.Or(spec.Machine[boat.Name].Size, "large")
 	buildName := "cc-remote-build-" + profile + "-" + strings.ToLower(rand.Text()[:6])
 	machine, err := provider.CreateFresh(ctx, buildName, size, map[string]string{"cc-remote.build": profile})
+	if machine.ID != "" {
+		defer func() { _ = provider.Destroy(context.WithoutCancel(ctx), machine.ID) }()
+	}
 	if err != nil {
 		return err
 	}
-	defer func() { _ = provider.Destroy(context.WithoutCancel(ctx), machine.ID) }()
 
 	run := func(ctx context.Context, argv []string, stdin io.Reader) error {
 		res, err := provider.Exec(ctx, machine.ID, argv, stdin)

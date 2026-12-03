@@ -298,14 +298,15 @@ func (p *Provider) createAndWait(ctx context.Context, req createSandboxRequest, 
 	if created.Sandbox.ID == "" {
 		return providers.Machine{}, fmt.Errorf("create boat sandbox %s: response carried no sandbox id", req.Name)
 	}
+	machine := toMachine(created.Sandbox)
 	if allocated != nil {
-		if err := allocated(ctx, toMachine(created.Sandbox)); err != nil {
-			return providers.Machine{}, err
+		if err := allocated(ctx, machine); err != nil {
+			return machine, err
 		}
 	}
 	ready, err := p.waitReady(ctx, created.Sandbox.ID)
 	if err != nil {
-		return providers.Machine{}, fmt.Errorf("wait for boat sandbox %s: %w", created.Sandbox.ID, err)
+		return machine, fmt.Errorf("wait for boat sandbox %s: %w", created.Sandbox.ID, err)
 	}
 	return toMachine(ready), nil
 }

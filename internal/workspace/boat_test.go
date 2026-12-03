@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -143,5 +144,100 @@ func TestBoatCreateRefusesMismatchedSnapshotAndExtendsDeadline(t *testing.T) {
 	saved, err := goodSession.Recorded("ws-good")
 	if err != nil || !saved.RecordedDeadline().Equal(extendedDeadline) {
 		t.Errorf("saved deadline = %v, %v; want %v", saved.RecordedDeadline(), err, extendedDeadline)
+	}
+}
+
+type failingReadinessFake struct {
+	*providertest.Fake
+	machine     providers.Machine
+	returnEmpty bool
+	err         error
+}
+
+func (f *failingReadinessFake) Create(ctx context.Context, spec providers.Spec) (providers.Machine, error) {
+	if spec.Allocated != nil {
+		if err := spec.Allocated(ctx, f.machine); err != nil {
+			return f.machine, err
+		}
+	}
+	if f.returnEmpty {
+		return providers.Machine{}, f.err
+	}
+	return f.machine, f.err
+}
+
+func TestCreateReadinessFailureKeepsRecordedMachineID(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		returnEmpty bool
+	}{
+		{name: "with returned machine", returnEmpty: false},
+		{name: "with empty machine after allocated callback", returnEmpty: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			invPath := filepath.Join(dir, "inventory.yaml")
+			if err := os.WriteFile(invPath, []byte("version: 1\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			inv, err := images.Load(invPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scripts, err := images.Render(inv, "lean")
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot := images.SnapshotName("lean", scripts.Fingerprint())
+			cfgPath := filepath.Join(dir, "config.yaml")
+			body := "repository: https://github.com/example/app\n" +
+				"ref: main\n" +
+				"provider: boat\n" +
+				"profile: lean\n" +
+				"state_dir: " + filepath.Join(dir, "state") + "\n" +
+				"providers:\n  boat: {}\n" +
+				"workspace_dirs:\n  boat: /home/user\n" +
+				"profiles:\n  lean:\n    checkout: shallow\n    machine:\n      boat: { image: " + snapshot + ", size: large }\n" +
+				"inventory: ./inventory.yaml\n"
+			if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.Load(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := &providertest.Fake{
+				Facts: providers.Traits{
+					TailnetMode: providers.TailnetKernel,
+					Supervisor:  providers.SupervisorSystemd,
+					Platform:    "linux/amd64",
+				},
+			}
+			fake := &failingReadinessFake{
+				Fake:        base,
+				machine:     providers.Machine{ID: "sb_stuck", Provider: boat.Name},
+				returnEmpty: tt.returnEmpty,
+				err:         errors.New("wait for boat sandbox sb_stuck: entered state error"),
+			}
+			session, err := Open(cfg, fake, boat.Name, "lean", Platform{})
+			if err != nil {
+				t.Fatalf("Open = %v", err)
+			}
+			session.Log = slog.New(slog.DiscardHandler)
+			session.Stderr = io.Discard
+			session.Token = func(context.Context) (string, error) { return "test-token", nil }
+
+			_, err = session.Create(t.Context(), "ws-stuck", Source{Ref: "main"})
+			if err == nil || !strings.Contains(err.Error(), "sb_stuck") {
+				t.Fatalf("Create = %v, want error naming sb_stuck", err)
+			}
+			rec, err := session.Recorded("ws-stuck")
+			if err != nil {
+				t.Fatalf("Recorded = %v", err)
+			}
+			if rec.Machine != "sb_stuck" || !rec.Unverified {
+				t.Errorf("record = %+v, want Machine=sb_stuck Unverified=true", rec)
+			}
+		})
 	}
 }
