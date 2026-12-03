@@ -301,12 +301,12 @@ system:
 	}
 	joined := strings.Join(cmds, "\n")
 	for _, want := range []string{
-		"'packages'",
-		"'tools'",
+		"bash -s packages",
+		"bash -s tools",
 		"/usr/local/bin/cc-remote-start",
 		"plugins.sh.tmp",
-		"'install'",
-		"'natives'",
+		"plugins.sh install",
+		"plugins.sh natives",
 		"/opt/cc-remote/tools/claude-2.1.1/claude",
 		"$HOME/.local/bin/cc-remote.tmp",
 		`bash -s home "$HOME"`,
