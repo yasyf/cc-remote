@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **`cc-remote attach` finds a host Rex already lists, reading its label from each entry's `host` object, so a second attach to the same workspace reuses it instead of failing on `rex hosts add`.**
 - **Sprite downloads read in 64 MiB ranges, since the Sprites `fs/read` endpoint now answers 502 to a larger response and every payload build failed fetching its archive.**
 
 ### Added

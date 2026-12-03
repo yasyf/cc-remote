@@ -53,7 +53,9 @@ type rexHostList struct {
 }
 
 type rexHost struct {
-	Label string `json:"label"`
+	Host struct {
+		Label string `json:"label"`
+	} `json:"host"`
 }
 
 type rexSessionList struct {
@@ -265,7 +267,7 @@ func (r rexClient) ensureSession(ctx context.Context, bin, name, projectRoot str
 		return "", false, fmt.Errorf("parse rex hosts list: %w", err)
 	}
 	hasHost := slices.ContainsFunc(hosts.Hosts, func(host rexHost) bool {
-		return strings.EqualFold(host.Label, name)
+		return strings.EqualFold(host.Host.Label, name)
 	})
 	if !hasHost {
 		if _, err := providers.Output(ctx, r.runner, providers.Command{Name: bin, Args: []string{"hosts", "add", name, rexAddress(name)}}); err != nil {
