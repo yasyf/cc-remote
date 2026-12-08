@@ -29,13 +29,15 @@ func newKeysCmd() *cobra.Command {
 
 func newKeysPushCmd() *cobra.Command {
 	var flags selection
+	var only []string
 	cmd := &cobra.Command{
 		Use:   "push <machine>",
 		Short: "Capture every orca.keys key on this machine and write them to the remote machine's memory for its steps",
 		Long: `push runs each orca.keys command here, as a launch captures it, and writes what the commands
 print to /dev/shm/cc-remote on the machine, never to its disk: the exports every step sources before its
 command, the AWS session and the GitHub App token. It prints JSON naming the machine and, when a key
-expires, the earliest expiry, so the caller pushes again before then; a second push replaces the first.`,
+expires, the earliest expiry, so the caller pushes again before then; a second push replaces the first.
+--only pushes just the named orca.keys, so a machine that runs one build gets only what the build reads.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := flags.load()
@@ -50,7 +52,11 @@ expires, the earliest expiry, so the caller pushes again before then; a second p
 			if err != nil {
 				return err
 			}
-			expires, err := pushKeys(cmd.Context(), provider, cfg.State(), cfg.Orca.Keys, launcher, args[0])
+			keys, err := onlyKeys(cfg.Orca.Keys, only)
+			if err != nil {
+				return err
+			}
+			expires, err := pushKeys(cmd.Context(), provider, cfg.State(), keys, launcher, args[0])
 			if err != nil {
 				return err
 			}
@@ -58,7 +64,23 @@ expires, the earliest expiry, so the caller pushes again before then; a second p
 		},
 	}
 	flags.bind(cmd)
+	cmd.Flags().StringSliceVar(&only, "only", nil, "push only these orca.keys, such as github,aws (default every key)")
 	return cmd
+}
+
+func onlyKeys(keys map[string][]string, only []string) (map[string][]string, error) {
+	if len(only) == 0 {
+		return keys, nil
+	}
+	picked := make(map[string][]string, len(only))
+	for _, name := range only {
+		command, ok := keys[name]
+		if !ok {
+			return nil, fmt.Errorf("orca.keys has no %s", name)
+		}
+		picked[name] = command
+	}
+	return picked, nil
 }
 
 func pushKeys(ctx context.Context, provider providers.Provider, dir state.Dir, keys map[string][]string, launcher author, machine string) (*time.Time, error) {

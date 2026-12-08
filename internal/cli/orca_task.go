@@ -1393,8 +1393,10 @@ func (s secrets) clear() {
 func captureKeys(ctx context.Context, dir state.Dir, keys map[string][]string, agent orca.Agent) (secrets, error) {
 	var captured secrets
 	var err error
-	if captured.key, err = captureKey(ctx, dir, keys[agent.KeyProvider()]); err != nil {
-		return secrets{}, err
+	if command, ok := keys[agent.KeyProvider()]; ok {
+		if captured.key, err = captureKey(ctx, dir, command); err != nil {
+			return secrets{}, err
+		}
 	}
 	if command, ok := keys[agent.JudgeKeyProvider()]; ok {
 		if captured.judge, err = captureKey(ctx, dir, command); err != nil {
