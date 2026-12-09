@@ -2,19 +2,21 @@ name: CI
 
 # Every PR runs the whole suite on Linux in one job. A push to main reruns it
 # only when no PR at the same tree passed CI first (a direct push), so each
-# merge is graded once. macOS runs weekly and on dispatch; the darwin build is
-# vetted from Linux on every run.
+# merge is graded once. macOS runs on demand (Run workflow, or a `macos` label
+# on a PR) and once a month, on the first Monday; the darwin build is vetted
+# from Linux on every run.
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
   schedule:
     - cron: "23 9 * * 1"
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
+  group: ci-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}-${{ github.event.action == 'labeled' && 'label' || 'run' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -60,7 +62,7 @@ jobs:
   # job: each was under a minute or two, and every job bills whole minutes.
   test:
     needs: gate
-    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.gate.outputs.run != 'false' }}
+    if: ${{ !cancelled() && github.event_name != 'schedule' && github.event.action != 'labeled' && needs.gate.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -109,8 +111,27 @@ jobs:
       - name: actionlint
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 .github/workflows/*.yml
 
+  # The Monday cron fires weekly; only the first Monday of the month goes on.
+  monthly:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      due: ${{ steps.day.outputs.due }}
+    steps:
+      - id: day
+        run: echo "due=$([ "$(date -u +%-d)" -le 7 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
   test-macos:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: monthly
+    if: >-
+      ${{ !cancelled() && (
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'schedule' && needs.monthly.outputs.due == 'true') ||
+        (github.event_name == 'pull_request' && (
+          github.event.action == 'labeled' && github.event.label.name == 'macos' ||
+          github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'macos'))))
+      }}
     runs-on: macos-latest
     timeout-minutes: 20
     steps:

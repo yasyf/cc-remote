@@ -41,7 +41,7 @@ cc-remote/
 │   ├── architecture.md    # lifecycle and ownership
 │   └── orca-workspaces.md # client setup and commands
 ├── .github/workflows/
-│   ├── ci.yml             # one Ubuntu job per PR (vet, test -race, build, darwin vet/build, lint, vulncheck, actionlint); macOS weekly + dispatch
+│   ├── ci.yml             # one Ubuntu job per PR (vet, test -race, build, darwin vet/build, lint, vulncheck, actionlint); macOS on demand (`macos` label, Run workflow) + first Monday monthly
 │   ├── release.yml        # v* tags call the shared homebrew-tap release-go workflow
 │   └── guides.yml         # render guides from fragments
 ├── .goreleaser.yaml       # signed linux/darwin binaries and the Homebrew cask
