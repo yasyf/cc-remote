@@ -423,7 +423,11 @@ func (p *Provider) destroy(ctx context.Context, id string) error {
 }
 
 func (p *Provider) Exec(ctx context.Context, id string, cmd []string, stdin io.Reader) (providers.Result, error) {
-	return p.Stream(ctx, id, cmd, stdin, nil)
+	result, err := p.Stream(ctx, id, cmd, stdin, nil)
+	if err == nil && neverStarted(result, 0) {
+		return providers.Result{}, fmt.Errorf("sprite %s: %s", id, bytes.TrimSpace(result.Stderr))
+	}
+	return result, err
 }
 
 func (p *Provider) Stream(ctx context.Context, id string, cmd []string, stdin io.Reader, stdout io.Writer) (providers.Result, error) {
@@ -456,9 +460,6 @@ func (p *Provider) Stream(ctx context.Context, id string, cmd []string, stdin io
 	}
 	if err != nil || result.ExitCode == 0 {
 		return result, err
-	}
-	if neverStarted(result, streamed) {
-		return providers.Result{}, fmt.Errorf("sprite %s: %s", id, bytes.TrimSpace(result.Stderr))
 	}
 	_, err = p.Get(ctx, id)
 	return result, err

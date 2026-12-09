@@ -1,6 +1,7 @@
 package sprites
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -135,6 +136,28 @@ func TestExecRunsAgainOnlyWhenTheCLINeverStartedTheCommandAndItsInputCanBeReadAg
 				t.Errorf("runs read %q, want %q", runner.stdins, tt.wantStdins)
 			}
 		})
+	}
+}
+
+func TestStreamReturnsExitCodeAfterFailedConnects(t *testing.T) {
+	waits := startWaits
+	startWaits = []time.Duration{0, 0}
+	t.Cleanup(func() { startWaits = waits })
+	neverRan := providers.Result{Stderr: []byte(startFailure + ": read tcp: operation timed out\n"), ExitCode: 1}
+	p, fake := newProvider(t)
+	fake.sprites["s1"] = &fakeSprite{status: "running"}
+	runner := &startFailures{Runner: p.Runner, left: 3, failed: neverRan}
+	p.Runner = runner
+	var out bytes.Buffer
+	result, err := p.Stream(t.Context(), "s1", []string{"true"}, strings.NewReader("input"), &out)
+	if err != nil {
+		t.Fatalf("Stream error = %v, want nil", err)
+	}
+	if result.ExitCode != 1 {
+		t.Errorf("exit %d, want 1", result.ExitCode)
+	}
+	if !slices.Equal(runner.stdins, []string{"input", "input", "input"}) {
+		t.Errorf("runs read %q, want 3 attempts", runner.stdins)
 	}
 }
 
