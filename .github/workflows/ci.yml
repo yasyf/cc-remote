@@ -1,26 +1,68 @@
 name: CI
 
+# Every PR runs the whole suite on Linux in one job. A push to main reruns it
+# only when no PR at the same tree passed CI first (a direct push), so each
+# merge is graded once. macOS runs weekly and on dispatch; the darwin build is
+# vetted from Linux on every run.
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: "23 9 * * 1"
+  workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
 
 jobs:
+  # On a push to main, decide whether the pushed commit was already graded: a
+  # merged PR whose head has the same tree and whose PR CI run succeeded. Any
+  # lookup that fails falls through to running the suite.
+  gate:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          run=true
+          if tree="$(gh api "repos/$REPO/git/commits/$SHA" --jq .tree.sha)" &&
+            heads="$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '.[] | select(.merged_at != null) | .head.sha')"; then
+            for head in $heads; do
+              head_tree="$(gh api "repos/$REPO/git/commits/$head" --jq .tree.sha)" || continue
+              [ "$head_tree" = "$tree" ] || continue
+              passed="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request&status=success&per_page=1" --jq .total_count)" || continue
+              if [ "${passed:-0}" -gt 0 ]; then
+                echo "$SHA has the tree of PR head $head, whose CI passed; skipping the rerun"
+                run=false
+                break
+              fi
+            done
+          fi
+          [ "$run" = false ] || echo "$SHA has no passing PR run at its tree; running the suite"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  # Test, lint, govulncheck, the rendered image scripts and actionlint, in one
+  # job: each was under a minute or two, and every job bills whole minutes.
   test:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest","macos-latest"]') }}
+    needs: gate
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.gate.outputs.run != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
@@ -34,46 +76,20 @@ jobs:
         run: go test -race -count=1 ./...
       - name: Build
         run: go build ./...
-
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          check-latest: true
-          cache: true
+      - name: Vet and build for darwin
+        env:
+          GOOS: darwin
+        run: |
+          go vet ./...
+          go build ./...
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
           version: latest
-
-  vuln:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          check-latest: true
-          cache: true
       - name: govulncheck
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@latest
           govulncheck ./...
-
-  scripts:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
       - name: Render the example inventory and the closure fixture
         run: |
           for profile in agents stack cursor-worker; do
@@ -90,15 +106,23 @@ jobs:
         run: shellcheck "$RUNNER_TEMP"/images/*/*.sh "$RUNNER_TEMP"/images/*/namespace/*.sh
       - name: Compile the service supervisor
         run: python3 -m py_compile images/supervise.py
+      - name: actionlint
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 .github/workflows/*.yml
 
-  workflow:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+  test-macos:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+          check-latest: true
           cache: true
-      - name: actionlint
-        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 .github/workflows/*.yml
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race -count=1 ./...
+      - name: Build
+        run: go build ./...

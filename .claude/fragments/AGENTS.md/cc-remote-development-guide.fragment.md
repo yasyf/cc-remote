@@ -41,10 +41,9 @@ cc-remote/
 │   ├── architecture.md    # lifecycle and ownership
 │   └── orca-workspaces.md # client setup and commands
 ├── .github/workflows/
-│   ├── ci.yml             # vet/test -race/build on Ubuntu + macOS; golangci-lint, govulncheck, actionlint
+│   ├── ci.yml             # one Ubuntu job per PR (vet, test -race, build, darwin vet/build, lint, vulncheck, actionlint); macOS weekly + dispatch
 │   ├── release.yml        # v* tags call the shared homebrew-tap release-go workflow
-│   ├── guides.yml         # render guides from fragments
-│   └── cc-notes.yml       # reconcile merged tasks
+│   └── guides.yml         # render guides from fragments
 ├── .goreleaser.yaml       # signed linux/darwin binaries and the Homebrew cask
 ├── .claude/fragments/     # cc-guides layouts; edit fragments, never rendered files
 ├── AGENTS.md              # rendered development guide
