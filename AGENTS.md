@@ -42,7 +42,7 @@ cc-remote/
 │   ├── architecture.md    # lifecycle and ownership
 │   └── orca-workspaces.md # client setup and commands
 ├── .github/workflows/
-│   ├── ci.yml             # one Ubuntu job per PR (vet, test -race, build, darwin vet/build, lint, vulncheck, actionlint); macOS weekly + dispatch
+│   ├── ci.yml             # one Ubuntu job per PR (vet, test -race, build, darwin vet/build, lint, vulncheck, actionlint); macOS on demand (`macos` label, Run workflow) + first Monday monthly
 │   ├── release.yml        # v* tags call the shared homebrew-tap release-go workflow
 │   └── guides.yml         # render guides from fragments
 ├── .goreleaser.yaml       # signed linux/darwin binaries and the Homebrew cask
@@ -127,7 +127,7 @@ Target Go 1.26+. Run `task build`, `task test` (`go test -race`), and `task lint
 
 **Verify before asserting.** Don't report something as working, fixed, blocked, or impossible until you've checked — run it, read the output, reproduce the failure. "It should work" is not "it works."
 
-**CI is the verifier.** CI grades vet, race tests, lint, vulncheck, actionlint, and builds; every PR runs them on Ubuntu and vets and builds for darwin there; the macOS run is weekly or on dispatch. Don't delay opening or updating a PR for local runs. Run locally only to reproduce a red CI step.
+**CI is the verifier.** CI grades vet, race tests, lint, vulncheck, actionlint, and builds; every PR runs them on Ubuntu and vets and builds for darwin there; the macOS run is on demand (a `macos` PR label or Run workflow) and monthly. Don't delay opening or updating a PR for local runs. Run locally only to reproduce a red CI step.
 
 **Reproduce before fixing.** When something breaks, isolate the smallest failing case before editing or re-running. Re-running the whole command while changing code between runs hides the root cause; narrow to the one failing test or input first.
 
