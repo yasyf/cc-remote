@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`cc-remote keys push --only github,aws` pushes just the named `orca.keys`, so a machine that runs one build or test gets only the keys the build reads, not every key a worker gets.**
 
 ### Fixed
+- **`cc-remote pool claim <lane>` is idempotent: when a healthy workspace is already held under that exact claim name (either as a claimed warm spare or created under the lane's name), a repeated claim reuses and returns it with the same JSON output and exit 0, and destroys and replaces half-created or unusable leftovers.**
 - **`cc-remote attach` finds a host Rex already lists, reading its label from each entry's `host` object, so a second attach to the same workspace reuses it instead of failing on `rex hosts add`.**
 - **Sprite downloads read in 64 MiB ranges, since the Sprites `fs/read` endpoint now answers 502 to a larger response and every payload build failed fetching its archive.**
 
