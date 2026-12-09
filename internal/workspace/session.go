@@ -380,6 +380,7 @@ func (s *Session) verifyTailnet(ctx context.Context) error {
 var (
 	ErrNotRecorded = errors.New("no workspace is recorded")
 	ErrUnverified  = errors.New("never confirmed")
+	ErrStale       = errors.New("workspace is stale")
 )
 
 func (s *Session) Recorded(name string) (*Record, error) {
@@ -1132,7 +1133,7 @@ func (s *Session) publish(ctx context.Context, machine string) error {
 
 func (s *Session) sameImage(record *Record) error {
 	if record.Image != s.image || record.ImageSpec != s.imageSpec {
-		return fmt.Errorf("the image of profile %s changed since %s was created (image %q with declaration %.12s, now %q with %.12s); a machine cannot change its image in place, so destroy %s and create it again", s.Profile, record.Name, record.Image, record.ImageSpec, s.image, s.imageSpec, record.Name)
+		return fmt.Errorf("%w: the image of profile %s changed since %s was created (image %q with declaration %.12s, now %q with %.12s); a machine cannot change its image in place, so destroy %s and create it again", ErrStale, s.Profile, record.Name, record.Image, record.ImageSpec, s.image, s.imageSpec, record.Name)
 	}
 	return nil
 }
@@ -1142,6 +1143,10 @@ func (s *Session) toolsReady(ctx context.Context, record *Record) error {
 		return err
 	}
 	if err := s.Scripts.Ready(ctx, s.exec(record.Machine), s.Stamp); err != nil {
+		var exited *ExitError
+		if errors.As(err, &exited) {
+			return fmt.Errorf("%w: the tools on %s are not ready at stamp %.12s, and a reused workspace is never provisioned again in place: %w", ErrStale, record.Machine, s.Stamp, err)
+		}
 		return fmt.Errorf("the tools on %s are not ready at stamp %.12s, and a reused workspace is never provisioned again in place: %w", record.Machine, s.Stamp, err)
 	}
 	s.Log.Info("the tools are ready at the current stamp", "machine", record.Machine, "stamp", s.Stamp[:12])

@@ -10,12 +10,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/yasyf/cc-remote/internal/providers"
-	"github.com/yasyf/cc-remote/internal/remote"
 	"github.com/yasyf/cc-remote/internal/state"
 	"github.com/yasyf/cc-remote/internal/workspace"
 )
-
-const liveStepScript = `for d in "` + remote.StateDir + `/steps"/*; do [ -d "$d" ] || continue; [ -e "$d/exit" ] && continue; pid=$(cat "$d/pid" 2>/dev/null) || continue; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && exit 0; done; exit 1`
 
 type poolClaim struct {
 	Workspace  string         `json:"workspace"`
@@ -38,13 +35,13 @@ func newPoolClaimCmd() *cobra.Command {
 		Short: "Claim an unused warm workspace for a lane, or create one under the lane's name, and print it as JSON",
 		Long: `claim takes the first unused warm workspace of the selected Sprite provider and profile for the lane, as
 orca prepare --warm does, checks out the requested ref on it while it holds the claim, and starts no Orca
-runtime, task or worker. If a healthy workspace is already held under the lane's name, claim reuses it (skipping
-the checkout if a step is already running on it) and returns the same output; if a leftover under that name is
-confirmed incomplete or unusable, claim removes and replaces it, while transient reuse errors leave the workspace
-untouched. With no warm workspace ready it creates a workspace named after the lane. Either way it starts a
-detached orca pool fill to top the pool back up, and prints the workspace, its machine, and whether it was warm or
-created. The caller runs its commands with step and ends with destroy, after which the next fill reaps the
-record.`,
+runtime, task or worker. If a healthy workspace is already held under the lane's name, claim reuses it and
+returns the same output (a repeat claim is for a caller whose earlier claim started no step yet); if a
+leftover under that name is confirmed incomplete or unusable, claim removes and replaces it, while transient
+reuse errors leave the workspace untouched. With no warm workspace ready it creates a workspace named after
+the lane. Either way it starts a detached orca pool fill to top the pool back up, and prints the workspace,
+its machine, and whether it was warm or created. The caller runs its commands with step and ends with
+destroy, after which the next fill reaps the record.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			session, err := flags.open()
@@ -169,22 +166,12 @@ func (p *orcaPool) reuseMember(ctx context.Context, name, lane, ref string) (*po
 	if member.Key != p.key {
 		return nil, p.releaseBrokenMember(ctx, member, "it belongs to another pool key", nil)
 	}
-	machine, reason, err := p.inspect(ctx, member)
+	reason, err := p.refusal(ctx, member)
 	if err != nil {
 		return nil, err
 	}
 	if reason != "" {
 		return nil, p.releaseBrokenMember(ctx, member, reason, nil)
-	}
-	live, err := hasLiveStep(ctx, p.session.Provider, machine)
-	if err != nil {
-		return nil, err
-	}
-	if live {
-		if err := p.settle(member, nil, nil); err != nil {
-			return nil, err
-		}
-		return &poolClaim{Workspace: member.Name, Machine: machine.ID, Allocation: allocationWarm, Replenish: p.replenish()}, nil
 	}
 	result, err := p.session.Reuse(ctx, member.Name, workspace.Source{Ref: ref})
 	if err != nil {
@@ -265,22 +252,7 @@ func unusableReuse(ctx context.Context, err error) bool {
 	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return false
 	}
-	if errors.Is(err, workspace.ErrNotRecorded) || errors.Is(err, workspace.ErrUnverified) || errors.Is(err, providers.ErrNotFound) {
-		return true
-	}
-	var exited *workspace.ExitError
-	return errors.As(err, &exited) && exited.ExitCode() != 0
-}
-
-func hasLiveStep(ctx context.Context, provider providers.Provider, machine providers.Machine) (bool, error) {
-	if machine.State != providers.StateRunning {
-		return false, nil
-	}
-	result, err := provider.Exec(ctx, machine.ID, []string{"sh", "-c", liveStepScript}, nil)
-	if err != nil {
-		return false, err
-	}
-	return result.ExitCode == 0, nil
+	return errors.Is(err, workspace.ErrNotRecorded) || errors.Is(err, workspace.ErrUnverified) || errors.Is(err, workspace.ErrStale) || errors.Is(err, providers.ErrNotFound)
 }
 
 func (p *orcaPool) reuseNamed(ctx context.Context, lane, ref string) (*poolClaim, error) {
@@ -319,13 +291,6 @@ func (p *orcaPool) reuseNamed(ctx context.Context, lane, ref string) (*poolClaim
 		return nil, fmt.Errorf("observe workspace %s before reusing it: %w", lane, err)
 	case machine.ID != record.Machine || machine.Provider != record.Provider || machine.Labels[workspace.LabelWorkspace] != lane:
 		return nil, fmt.Errorf("%s machine %s does not carry the ownership of workspace %s", record.Provider, record.Machine, lane)
-	}
-	live, err := hasLiveStep(ctx, p.session.Provider, machine)
-	if err != nil {
-		return nil, err
-	}
-	if live {
-		return &poolClaim{Workspace: record.Name, Machine: record.Machine, Allocation: allocationCreated, Replenish: p.replenish()}, nil
 	}
 	result, err := p.session.Reuse(ctx, lane, workspace.Source{Ref: ref})
 	if err != nil {
