@@ -3,6 +3,7 @@ package workspace
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -130,8 +131,8 @@ func TestReuseNeverProvisionsToolsThatDriftedFromTheStamp(t *testing.T) {
 	}
 	checkouts := h.machine.ran("ws-1", checkout)
 	before := len(h.machine.scripts["ws-1"])
-	if _, err := drifted.Reuse(ctx, "ws-1", Source{Ref: "main"}); err == nil || !strings.Contains(err.Error(), "never provisioned again in place") {
-		t.Fatalf("Reuse = %v, want the drifted tools refused", err)
+	if _, err := drifted.Reuse(ctx, "ws-1", Source{Ref: "main"}); err == nil || !errors.Is(err, ErrStale) || !strings.Contains(err.Error(), "never provisioned again in place") {
+		t.Fatalf("Reuse = %v, want ErrStale for the drifted tools", err)
 	}
 	reused := strings.Join(h.machine.scripts["ws-1"][before:], "\n")
 	if h.machine.ran("ws-1", checkout) != checkouts || strings.Contains(reused, installs) || strings.Contains(reused, publishes) || strings.Contains(reused, provisions) || strings.Contains(reused, configures) {

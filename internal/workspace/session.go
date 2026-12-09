@@ -377,7 +377,11 @@ func (s *Session) verifyTailnet(ctx context.Context) error {
 	return err
 }
 
-var ErrNotRecorded = errors.New("no workspace is recorded")
+var (
+	ErrNotRecorded = errors.New("no workspace is recorded")
+	ErrUnverified  = errors.New("never confirmed")
+	ErrStale       = errors.New("workspace is stale")
+)
 
 func (s *Session) Recorded(name string) (*Record, error) {
 	record := &Record{}
@@ -1129,7 +1133,7 @@ func (s *Session) publish(ctx context.Context, machine string) error {
 
 func (s *Session) sameImage(record *Record) error {
 	if record.Image != s.image || record.ImageSpec != s.imageSpec {
-		return fmt.Errorf("the image of profile %s changed since %s was created (image %q with declaration %.12s, now %q with %.12s); a machine cannot change its image in place, so destroy %s and create it again", s.Profile, record.Name, record.Image, record.ImageSpec, s.image, s.imageSpec, record.Name)
+		return fmt.Errorf("%w: the image of profile %s changed since %s was created (image %q with declaration %.12s, now %q with %.12s); a machine cannot change its image in place, so destroy %s and create it again", ErrStale, s.Profile, record.Name, record.Image, record.ImageSpec, s.image, s.imageSpec, record.Name)
 	}
 	return nil
 }
@@ -1139,6 +1143,10 @@ func (s *Session) toolsReady(ctx context.Context, record *Record) error {
 		return err
 	}
 	if err := s.Scripts.Ready(ctx, s.exec(record.Machine), s.Stamp); err != nil {
+		var exited *ExitError
+		if errors.As(err, &exited) {
+			return fmt.Errorf("%w: the tools on %s are not ready at stamp %.12s, and a reused workspace is never provisioned again in place: %w", ErrStale, record.Machine, s.Stamp, err)
+		}
 		return fmt.Errorf("the tools on %s are not ready at stamp %.12s, and a reused workspace is never provisioned again in place: %w", record.Machine, s.Stamp, err)
 	}
 	s.Log.Info("the tools are ready at the current stamp", "machine", record.Machine, "stamp", s.Stamp[:12])
@@ -1348,7 +1356,7 @@ func (s *Session) Resume(ctx context.Context, name string) (*Result, error) {
 		return nil, err
 	}
 	if record.Unverified {
-		return nil, fmt.Errorf("the create of %s never confirmed that %s came to exist, so it was not provisioned: run destroy %s, then create it again", record.Name, record.Machine, record.Name)
+		return nil, fmt.Errorf("the create of %s %w that %s came to exist, so it was not provisioned: run destroy %s, then create it again", record.Name, ErrUnverified, record.Machine, record.Name)
 	}
 	if s.Retain != nil {
 		if err := s.Retain(ctx, record); err != nil {
@@ -1376,7 +1384,7 @@ func (s *Session) Reuse(ctx context.Context, name string, source Source) (*Resul
 		return nil, err
 	}
 	if record.Unverified {
-		return nil, fmt.Errorf("the create of %s never confirmed that %s came to exist, so it is not reused", record.Name, record.Machine)
+		return nil, fmt.Errorf("the create of %s %w that %s came to exist, so it is not reused", record.Name, ErrUnverified, record.Machine)
 	}
 	if s.Retain != nil {
 		if err := s.Retain(ctx, record); err != nil {

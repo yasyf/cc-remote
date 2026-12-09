@@ -1,6 +1,7 @@
 package sprites
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -105,11 +106,12 @@ func TestExecRunsAgainOnlyWhenTheCLINeverStartedTheCommandAndItsInputCanBeReadAg
 		stdin      func() io.Reader
 		wantStdins []string
 		wantExit   int
+		wantErr    string
 	}{
 		{name: "one failed connect runs again with the whole input", failures: 1, failed: neverRan, stdin: func() io.Reader { return strings.NewReader("input") }, wantStdins: []string{"input", "input"}},
 		{name: "two failed connects still run", failures: 2, failed: neverRan, stdin: func() io.Reader { return strings.NewReader("input") }, wantStdins: []string{"input", "input", "input"}},
-		{name: "three failed connects end in the failure", failures: 3, failed: neverRan, stdin: func() io.Reader { return strings.NewReader("input") }, wantStdins: []string{"input", "input", "input"}, wantExit: 1},
-		{name: "input that cannot be read again never runs twice", failures: 1, failed: neverRan, stdin: func() io.Reader { return onlyReader{strings.NewReader("input")} }, wantStdins: []string{"input"}, wantExit: 1},
+		{name: "three failed connects end in the failure", failures: 3, failed: neverRan, stdin: func() io.Reader { return strings.NewReader("input") }, wantStdins: []string{"input", "input", "input"}, wantErr: "sprite s1: " + startFailure + ": read tcp: operation timed out"},
+		{name: "input that cannot be read again never runs twice", failures: 1, failed: neverRan, stdin: func() io.Reader { return onlyReader{strings.NewReader("input")} }, wantStdins: []string{"input"}, wantErr: "sprite s1: " + startFailure + ": read tcp: operation timed out"},
 		{name: "a command that ran and printed the same words never runs twice", failures: 1, failed: providers.Result{Stderr: []byte("wrote the row\n" + startFailure + "\n"), ExitCode: 1}, stdin: func() io.Reader { return strings.NewReader("input") }, wantStdins: []string{"input"}, wantExit: 1},
 		{name: "a command that printed output and then those words never runs twice", failures: 1, failed: providers.Result{Stdout: []byte("wrote"), Stderr: neverRan.Stderr, ExitCode: 1}, stdin: func() io.Reader { return strings.NewReader("input") }, wantStdins: []string{"input"}, wantExit: 1},
 	}
@@ -120,7 +122,11 @@ func TestExecRunsAgainOnlyWhenTheCLINeverStartedTheCommandAndItsInputCanBeReadAg
 			runner := &startFailures{Runner: p.Runner, left: tt.failures, failed: tt.failed}
 			p.Runner = runner
 			result, err := p.Exec(context.Background(), "s1", []string{"true"}, tt.stdin())
-			if err != nil {
+			if tt.wantErr != "" {
+				if err == nil || err.Error() != tt.wantErr {
+					t.Fatalf("Exec error = %v, want %q", err, tt.wantErr)
+				}
+			} else if err != nil {
 				t.Fatal(err)
 			}
 			if result.ExitCode != tt.wantExit {
@@ -130,6 +136,28 @@ func TestExecRunsAgainOnlyWhenTheCLINeverStartedTheCommandAndItsInputCanBeReadAg
 				t.Errorf("runs read %q, want %q", runner.stdins, tt.wantStdins)
 			}
 		})
+	}
+}
+
+func TestStreamReturnsExitCodeAfterFailedConnects(t *testing.T) {
+	waits := startWaits
+	startWaits = []time.Duration{0, 0}
+	t.Cleanup(func() { startWaits = waits })
+	neverRan := providers.Result{Stderr: []byte(startFailure + ": read tcp: operation timed out\n"), ExitCode: 1}
+	p, fake := newProvider(t)
+	fake.sprites["s1"] = &fakeSprite{status: "running"}
+	runner := &startFailures{Runner: p.Runner, left: 3, failed: neverRan}
+	p.Runner = runner
+	var out bytes.Buffer
+	result, err := p.Stream(t.Context(), "s1", []string{"true"}, strings.NewReader("input"), &out)
+	if err != nil {
+		t.Fatalf("Stream error = %v, want nil", err)
+	}
+	if result.ExitCode != 1 {
+		t.Errorf("exit %d, want 1", result.ExitCode)
+	}
+	if !slices.Equal(runner.stdins, []string{"input", "input", "input"}) {
+		t.Errorf("runs read %q, want 3 attempts", runner.stdins)
 	}
 }
 
