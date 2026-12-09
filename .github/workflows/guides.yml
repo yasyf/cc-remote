@@ -6,7 +6,7 @@ name: Guides
 on:
   push:
     branches: [main]
-    paths: &guides-paths
+    paths:
       - ".claude/cc-guides.toml"
       - ".claude/fragments/**"
       - ".claude/settings.json"
@@ -18,7 +18,16 @@ on:
       - ".github/workflows/guides.yml"
   pull_request:
     branches: [main]
-    paths: *guides-paths
+    paths:
+      - ".claude/cc-guides.toml"
+      - ".claude/fragments/**"
+      - ".claude/settings.json"
+      - ".gitignore"
+      - ".mcp.json"
+      - ".pre-commit-config.yaml"
+      - "AGENTS.md"
+      - "CLAUDE.md"
+      - ".github/workflows/guides.yml"
   repository_dispatch: {types: [cc-guides-render]}
   schedule: [{cron: "17 9 * * *"}]
   workflow_dispatch:
