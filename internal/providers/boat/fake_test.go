@@ -1655,6 +1655,77 @@ func TestAttachSurvivesMidFrameEOFAndConnectionResetWithoutGapsOrDuplicates(t *t
 	}
 }
 
+func TestAttachRidesThroughServerErrorFramesUntilTheCommandExits(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		faults   int
+		code     int
+		out      string
+		err      string
+		attempts int
+		waits    int
+	}{
+		{name: "a box that answers again", faults: 3, code: 5, out: "ABCDEF", attempts: 5, waits: 4},
+		{name: "a box that never answers again", faults: 1000, out: "ABC", err: "boat attach error (box_unresponsive): connect ECONNREFUSED 51.91.0.90:21045", attempts: 121, waits: 120},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeServer(t)
+			p, sleeps := f.provider(t)
+			machine, err := p.Create(t.Context(), providers.Spec{Name: "alpha", Image: "cc-remote-lean-0123456789abcdef", Size: "large"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pid, err := p.Detach(t.Context(), machine.ID, []string{"sh", "-c", "printf 'ABCDEF'; exit 5"}, nil)
+			if err != nil {
+				t.Fatalf("Detach = %v", err)
+			}
+			attempts := 0
+			f.mu.Lock()
+			f.attachScript = func(w http.ResponseWriter, _ *http.Request, _ string, pid, stdoutOff, _ int) bool {
+				attempts++
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				w.WriteHeader(http.StatusOK)
+				enc := json.NewEncoder(w)
+				_ = enc.Encode(map[string]any{"type": "attached", "processId": pid})
+				switch {
+				case attempts == 1:
+					_ = enc.Encode(map[string]any{"type": "stdout", "data": "ABC", "nextOffset": 3})
+					_ = enc.Encode(map[string]any{"type": "error", "error": "box_unresponsive", "message": "connect ECONNREFUSED 51.91.0.90:21045"})
+				case attempts <= 1+tc.faults:
+					_ = enc.Encode(map[string]any{"type": "error", "error": "box_unresponsive", "message": "connect ECONNREFUSED 51.91.0.90:21045"})
+				default:
+					_ = enc.Encode(map[string]any{"type": "stdout", "data": "DEF"[stdoutOff-3:], "nextOffset": 6})
+					_ = enc.Encode(map[string]any{"type": "exit", "status": "exited", "exitCode": 5, "stdoutOffset": 6, "stderrOffset": 0})
+				}
+				return true
+			}
+			f.mu.Unlock()
+
+			var out bytes.Buffer
+			code, err := p.Attach(t.Context(), machine.ID, pid, 0, &out)
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("Attach = code %d, err %v; want an error naming %q", code, err, tc.err)
+				}
+			} else if err != nil || code != tc.code {
+				t.Fatalf("Attach = code %d, err %v; want %d", code, err, tc.code)
+			}
+			if out.String() != tc.out {
+				t.Errorf("Attach output = %q, want %q", out.String(), tc.out)
+			}
+			waits := 0
+			for _, d := range *sleeps {
+				if d == 5*time.Second {
+					waits++
+				}
+			}
+			if attempts != tc.attempts || waits != tc.waits {
+				t.Errorf("attempts = %d, 5s waits = %d; want %d, %d", attempts, waits, tc.attempts, tc.waits)
+			}
+		})
+	}
+}
+
 func TestCreateReadinessFailureReturnsAllocatedID(t *testing.T) {
 	f := newFakeServer(t)
 	f.readyPolls = 1

@@ -21,6 +21,8 @@ import (
 
 const (
 	reconnectDelay     = 250 * time.Millisecond
+	faultDelay         = 5 * time.Second
+	maxAttachFaults    = 120
 	maxStartingRetries = 12
 	killTimeout        = 10 * time.Second
 )
@@ -50,6 +52,15 @@ while sel.get_map():
 code = child.wait()
 sys.exit(code if code >= 0 else 128 - code)
 `
+
+type attachFault struct {
+	code    string
+	message string
+}
+
+func (e *attachFault) Error() string {
+	return fmt.Sprintf("boat attach error (%s): %s", e.code, e.message)
+}
 
 type commandRequest struct {
 	Command  string `json:"command"`
@@ -250,7 +261,7 @@ func (p *Provider) attach(ctx context.Context, id, pid string, offset int, stdou
 	if offset < 0 {
 		return 0, fmt.Errorf("boat attach offset %d must be non-negative", offset)
 	}
-	stdoutOffset, stderrOffset := offset, 0
+	stdoutOffset, stderrOffset, faults := offset, 0, 0
 	for {
 		query := url.Values{
 			"stdoutOffset": {strconv.Itoa(stdoutOffset)},
@@ -270,10 +281,21 @@ func (p *Provider) attach(ctx context.Context, id, pid string, offset int, stdou
 			}
 			return 0, mapSandboxNotFound(id, "attach command "+pid, err)
 		}
+		read := stdoutOffset + stderrOffset
 		code, done, planned, streamErr := readAttachStream(resp.Body, &stdoutOffset, &stderrOffset, stdout, stderr)
 		_ = resp.Body.Close()
 		if done {
 			return code, nil
+		}
+		if stdoutOffset+stderrOffset > read {
+			faults = 0
+		}
+		if fault := (*attachFault)(nil); errors.As(streamErr, &fault) && faults < maxAttachFaults {
+			faults++
+			if err := p.sleep(ctx, faultDelay); err != nil {
+				return 0, err
+			}
+			continue
 		}
 		if streamErr != nil {
 			return 0, streamErr
@@ -355,7 +377,7 @@ func readAttachStream(body io.Reader, stdoutOffset, stderrOffset *int, stdout, s
 				}
 				return 0, true, false, nil
 			case "error":
-				return 0, false, false, fmt.Errorf("boat attach error (%s): %s", frame.Error, frame.Message)
+				return 0, false, false, &attachFault{code: frame.Error, message: frame.Message}
 			}
 		}
 		if readErr != nil {

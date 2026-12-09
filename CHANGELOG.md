@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`cc-remote keys push --only github,aws` pushes just the named `orca.keys`, so a machine that runs one build or test gets only the keys the build reads, not every key a worker gets.**
 
 ### Fixed
+- **A step on a Boat box rides through an error the Boat API sends mid-attach, such as `box_unresponsive` or a database pool timeout: it waits 5 s and follows again from the byte it holds, for up to 10 minutes without new output, so a short outage no longer ends the step with exit 1 while its command keeps running.**
 - **`cc-remote pool claim <lane>` is idempotent: when a healthy workspace is already held under that exact claim name (either as a claimed warm spare or created under the lane's name), a repeated claim reuses and returns it with the same JSON output and exit 0, destroys and replaces leftovers only on clear evidence they are unusable, and keeps the box on transient reuse failures (including Sprites `exec` connect failures that never start the command).**
 - **`cc-remote attach` finds a host Rex already lists, reading its label from each entry's `host` object, so a second attach to the same workspace reuses it instead of failing on `rex hosts add`.**
 - **Sprite downloads read in 64 MiB ranges, since the Sprites `fs/read` endpoint now answers 502 to a larger response and every payload build failed fetching its archive.**
