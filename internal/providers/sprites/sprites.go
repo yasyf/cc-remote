@@ -457,6 +457,9 @@ func (p *Provider) Stream(ctx context.Context, id string, cmd []string, stdin io
 	if err != nil || result.ExitCode == 0 {
 		return result, err
 	}
+	if neverStarted(result, streamed) {
+		return providers.Result{}, fmt.Errorf("sprite %s: %s", id, bytes.TrimSpace(result.Stderr))
+	}
 	_, err = p.Get(ctx, id)
 	return result, err
 }

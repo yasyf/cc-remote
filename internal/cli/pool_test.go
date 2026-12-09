@@ -15,16 +15,24 @@ import (
 
 	"github.com/yasyf/cc-remote/internal/providers"
 	"github.com/yasyf/cc-remote/internal/providers/providertest"
+	"github.com/yasyf/cc-remote/internal/providers/sprites"
 	"github.com/yasyf/cc-remote/internal/state"
 	"github.com/yasyf/cc-remote/internal/tailnet"
 	"github.com/yasyf/cc-remote/internal/workspace"
 )
+
+type runnerFunc func(context.Context, providers.Command) (providers.Result, error)
+
+func (f runnerFunc) Run(ctx context.Context, cmd providers.Command) (providers.Result, error) {
+	return f(ctx, cmd)
+}
 
 type failingReuse struct {
 	*providertest.Fake
 	wakeErr func(id string) error
 	execErr func(id string, cmd []string) error
 	execRes func(id string, cmd []string) (providers.Result, bool)
+	exec    func(ctx context.Context, id string, cmd []string, stdin io.Reader) (providers.Result, error, bool)
 }
 
 func (f *failingReuse) Wake(ctx context.Context, id string) error {
@@ -37,6 +45,11 @@ func (f *failingReuse) Wake(ctx context.Context, id string) error {
 }
 
 func (f *failingReuse) Exec(ctx context.Context, id string, cmd []string, stdin io.Reader) (providers.Result, error) {
+	if f.exec != nil {
+		if result, err, ok := f.exec(ctx, id, cmd, stdin); ok {
+			return result, err
+		}
+	}
 	if f.execErr != nil {
 		if err := f.execErr(id, cmd); err != nil {
 			return providers.Result{}, err
@@ -641,6 +654,82 @@ func TestPoolClaimKeepsHealthyWorkspaceOnTransientReuseErrors(t *testing.T) {
 			w.free("lane-a")
 		})
 	}
+}
+
+func TestPoolClaimKeepsHealthyWorkspaceOnSpritesNeverStartedToolsCheck(t *testing.T) {
+	w := newWarmPool(t)
+	standInFill(t)
+	t.Setenv("REMOTE_HOME", w.local.Home("ccu-keep-0"))
+	if _, err := claimWorkspace(t.Context(), w.session, "ccu-keep-0", "main"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SPRITE_TOKEN", "")
+	t.Setenv("HOME", t.TempDir())
+	helper, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spriteProvider, err := sprites.New(sprites.Config{
+		Org:      "test-never-started",
+		CLI:      "sprite",
+		StateDir: t.TempDir(),
+		Helper:   helper,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var execAttempts int
+	spriteProvider.Runner = runnerFunc(func(_ context.Context, cmd providers.Command) (providers.Result, error) {
+		switch cmd.Args[0] {
+		case "exec":
+			execAttempts++
+			return providers.Result{Stderr: []byte("Error: failed to start sprite command: failed to connect: read tcp: operation timed out\n"), ExitCode: 1}, nil
+		case "api":
+			return providers.Result{Stdout: []byte(`{"name":"ccu-keep-0","status":"running","created_at":"2026-09-30T12:00:00Z"}` + "\n200")}, nil
+		default:
+			t.Fatalf("unexpected sprite command %q", cmd.Args)
+			return providers.Result{}, nil
+		}
+	})
+	calls := len(w.provider.Calls())
+	flaky := &failingReuse{
+		Fake: w.provider,
+		exec: func(ctx context.Context, id string, cmd []string, stdin io.Reader) (providers.Result, error, bool) {
+			if strings.Contains(strings.Join(cmd, " "), "ready") {
+				res, err := spriteProvider.Exec(ctx, id, cmd, stdin)
+				return res, err, true
+			}
+			return providers.Result{}, nil, false
+		},
+	}
+	session := w.over(flaky)
+	session.Token = w.session.Token
+	session.Stderr = w.session.Stderr
+	if _, err := claimWorkspace(t.Context(), session, "ccu-keep-0", "main"); err == nil || !strings.Contains(err.Error(), "failed to connect") {
+		t.Fatalf("claim = %v, want sprites connect error", err)
+	}
+	if execAttempts != 3 {
+		t.Errorf("sprite exec attempts = %d, want 3", execAttempts)
+	}
+	for _, call := range w.provider.Calls()[calls:] {
+		if strings.HasPrefix(call, "destroy ") || strings.HasPrefix(call, "create ") {
+			t.Errorf("never-started sprites failure made unexpected provider call %q", call)
+		}
+	}
+	if _, err := w.provider.Get(t.Context(), "ccu-keep-0"); err != nil {
+		t.Errorf("ccu-keep-0 lookup = %v, want healthy machine preserved", err)
+	}
+	if rec, err := w.session.Recorded("ccu-keep-0"); err != nil || rec.Unverified {
+		t.Errorf("record = %+v, %v; want verified record preserved", rec, err)
+	}
+	again, err := claimWorkspace(t.Context(), w.session, "ccu-keep-0", "main")
+	if err != nil {
+		t.Fatalf("claim after transient error cleared = %v", err)
+	}
+	if again.Workspace != "ccu-keep-0" || again.Machine != "ccu-keep-0" || again.Allocation != allocationCreated {
+		t.Errorf("recovered claim = %+v, want reused ccu-keep-0", again)
+	}
+	w.free("ccu-keep-0")
 }
 
 func TestPoolClaimReplacesWorkspaceOnUnusableReuseErrors(t *testing.T) {
