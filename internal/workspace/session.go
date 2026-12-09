@@ -377,7 +377,10 @@ func (s *Session) verifyTailnet(ctx context.Context) error {
 	return err
 }
 
-var ErrNotRecorded = errors.New("no workspace is recorded")
+var (
+	ErrNotRecorded = errors.New("no workspace is recorded")
+	ErrUnverified  = errors.New("never confirmed")
+)
 
 func (s *Session) Recorded(name string) (*Record, error) {
 	record := &Record{}
@@ -1348,7 +1351,7 @@ func (s *Session) Resume(ctx context.Context, name string) (*Result, error) {
 		return nil, err
 	}
 	if record.Unverified {
-		return nil, fmt.Errorf("the create of %s never confirmed that %s came to exist, so it was not provisioned: run destroy %s, then create it again", record.Name, record.Machine, record.Name)
+		return nil, fmt.Errorf("the create of %s %w that %s came to exist, so it was not provisioned: run destroy %s, then create it again", record.Name, ErrUnverified, record.Machine, record.Name)
 	}
 	if s.Retain != nil {
 		if err := s.Retain(ctx, record); err != nil {
@@ -1376,7 +1379,7 @@ func (s *Session) Reuse(ctx context.Context, name string, source Source) (*Resul
 		return nil, err
 	}
 	if record.Unverified {
-		return nil, fmt.Errorf("the create of %s never confirmed that %s came to exist, so it is not reused", record.Name, record.Machine)
+		return nil, fmt.Errorf("the create of %s %w that %s came to exist, so it is not reused", record.Name, ErrUnverified, record.Machine)
 	}
 	if s.Retain != nil {
 		if err := s.Retain(ctx, record); err != nil {

@@ -504,35 +504,40 @@ func (p *orcaPool) locked(run func() error) error {
 }
 
 func (p *orcaPool) refusal(ctx context.Context, member *orcaMember) (string, error) {
+	_, reason, err := p.inspect(ctx, member)
+	return reason, err
+}
+
+func (p *orcaPool) inspect(ctx context.Context, member *orcaMember) (providers.Machine, string, error) {
 	if member.Pregrant != nil && !p.session.Config.Trusted() {
-		return "it holds a Codex trust pregrant that orca.trust no longer authorizes", nil
+		return providers.Machine{}, "it holds a Codex trust pregrant that orca.trust no longer authorizes", nil
 	}
 	switch _, err := os.Lstat(p.dir.Orca(member.Name)); {
 	case err == nil:
-		return "an Orca task is already recorded for it, so it is not unused", nil
+		return providers.Machine{}, "an Orca task is already recorded for it, so it is not unused", nil
 	case !errors.Is(err, fs.ErrNotExist):
-		return "", err
+		return providers.Machine{}, "", err
 	}
 	record, err := p.session.Recorded(member.Name)
 	if err != nil {
-		return "its workspace record is missing, unreadable, or another provider's or profile's", nil
+		return providers.Machine{}, "its workspace record is missing, unreadable, or another provider's or profile's", nil
 	}
 	if record.Name != member.Name {
-		return fmt.Sprintf("its workspace record names %s, not %s", record.Name, member.Name), nil
+		return providers.Machine{}, fmt.Sprintf("its workspace record names %s, not %s", record.Name, member.Name), nil
 	}
 	if record.Unverified || record.Machine == "" {
-		return "its create never confirmed a machine", nil
+		return providers.Machine{}, "its create never confirmed a machine", nil
 	}
 	machine, err := p.session.Provider.Get(ctx, record.Machine)
 	switch {
 	case errors.Is(err, providers.ErrNotFound):
-		return fmt.Sprintf("%s machine %s is gone", record.Provider, record.Machine), nil
+		return providers.Machine{}, fmt.Sprintf("%s machine %s is gone", record.Provider, record.Machine), nil
 	case err != nil:
-		return "", &unobserved{name: member.Name, err: err}
+		return providers.Machine{}, "", &unobserved{name: member.Name, err: err}
 	case machine.ID != record.Machine || machine.Provider != record.Provider || machine.Labels[workspace.LabelWorkspace] != member.Name || machine.Labels[workspace.LabelPool] != p.key:
-		return fmt.Sprintf("%s machine %s does not carry the ownership labels of warm workspace %s", record.Provider, record.Machine, member.Name), nil
+		return providers.Machine{}, fmt.Sprintf("%s machine %s does not carry the ownership labels of warm workspace %s", record.Provider, record.Machine, member.Name), nil
 	}
-	return "", nil
+	return machine, "", nil
 }
 
 func (p *orcaPool) settle(member *orcaMember, task *orcaTask, err error) error {

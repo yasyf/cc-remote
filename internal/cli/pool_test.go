@@ -2,17 +2,48 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/yasyf/cc-remote/internal/providers"
+	"github.com/yasyf/cc-remote/internal/providers/providertest"
 	"github.com/yasyf/cc-remote/internal/state"
+	"github.com/yasyf/cc-remote/internal/tailnet"
 	"github.com/yasyf/cc-remote/internal/workspace"
 )
+
+type failingReuse struct {
+	*providertest.Fake
+	wakeErr func(id string) error
+	execErr func(id string, cmd []string) error
+}
+
+func (f *failingReuse) Wake(ctx context.Context, id string) error {
+	if f.wakeErr != nil {
+		if err := f.wakeErr(id); err != nil {
+			return err
+		}
+	}
+	return f.Fake.Wake(ctx, id)
+}
+
+func (f *failingReuse) Exec(ctx context.Context, id string, cmd []string, stdin io.Reader) (providers.Result, error) {
+	if f.execErr != nil {
+		if err := f.execErr(id, cmd); err != nil {
+			return providers.Result{}, err
+		}
+	}
+	return f.Fake.Exec(ctx, id, cmd, stdin)
+}
 
 func TestPoolClaimChecksOutTheRequestedRefOnAWarmSpareBeforeItAnswers(t *testing.T) {
 	w := newWarmPool(t, "pool-a")
@@ -433,5 +464,431 @@ func TestPoolClaimPreservesForeignOrcaAndUnobservedWorkspaces(t *testing.T) {
 			t.Errorf("provider calls = %q, want foreign machine untouched", after)
 		}
 		w.free("ccu-6-0")
+	})
+}
+
+func TestPoolClaimKeepsHealthyWorkspaceOnTransientReuseErrors(t *testing.T) {
+	localExit := exec.Command("sh", "-c", "exit 1").Run()
+	if localExit == nil {
+		t.Fatal("sh -c 'exit 1' unexpectedly succeeded")
+	}
+	cases := []struct {
+		name      string
+		wantErr   string
+		configure func(*workspace.Session, *failingReuse)
+	}{
+		{
+			name:    "tailnet check fails",
+			wantErr: "tailnet client down",
+			configure: func(session *workspace.Session, _ *failingReuse) {
+				session.Enroller = &tailnet.Enroller{
+					Connect: func(context.Context) (*tailnet.Client, error) {
+						return nil, errors.New("tailnet client down")
+					},
+				}
+			},
+		},
+		{
+			name:    "provider wake returns 503",
+			wantErr: "boat answered 503",
+			configure: func(_ *workspace.Session, fake *failingReuse) {
+				fake.wakeErr = func(string) error { return errors.New("boat answered 503") }
+			},
+		},
+		{
+			name:    "provider wake times out",
+			wantErr: context.DeadlineExceeded.Error(),
+			configure: func(_ *workspace.Session, fake *failingReuse) {
+				fake.wakeErr = func(string) error { return context.DeadlineExceeded }
+			},
+		},
+		{
+			name:    "ssh probe fails during toolsReady",
+			wantErr: "ssh dial failed",
+			configure: func(_ *workspace.Session, fake *failingReuse) {
+				fake.execErr = func(_ string, cmd []string) error {
+					if strings.Contains(strings.Join(cmd, " "), "ready") {
+						return errors.New("ssh dial failed")
+					}
+					return nil
+				}
+			},
+		},
+		{
+			name:    "git refresh times out",
+			wantErr: context.DeadlineExceeded.Error(),
+			configure: func(_ *workspace.Session, fake *failingReuse) {
+				fake.execErr = func(_ string, cmd []string) error {
+					if strings.Contains(strings.Join(cmd, " "), "git ") {
+						return context.DeadlineExceeded
+					}
+					return nil
+				}
+			},
+		},
+		{
+			name:    "local command exits non-zero during tailnet check",
+			wantErr: "exit status 1",
+			configure: func(session *workspace.Session, _ *failingReuse) {
+				session.Enroller = &tailnet.Enroller{
+					Connect: func(context.Context) (*tailnet.Client, error) {
+						return nil, localExit
+					},
+				}
+			},
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run("created workspace/"+tt.name, func(t *testing.T) {
+			w := newWarmPool(t)
+			standInFill(t)
+			t.Setenv("REMOTE_HOME", w.local.Home("ccu-keep-0"))
+			if _, err := claimWorkspace(t.Context(), w.session, "ccu-keep-0", "main"); err != nil {
+				t.Fatal(err)
+			}
+			calls := len(w.provider.Calls())
+			flaky := &failingReuse{Fake: w.provider}
+			session := w.over(flaky)
+			session.Token = w.session.Token
+			session.Stderr = w.session.Stderr
+			tt.configure(session, flaky)
+			if _, err := claimWorkspace(t.Context(), session, "ccu-keep-0", "main"); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("claim = %v, want error containing %q", err, tt.wantErr)
+			}
+			for _, call := range w.provider.Calls()[calls:] {
+				if strings.HasPrefix(call, "destroy ") || strings.HasPrefix(call, "create ") {
+					t.Errorf("transient reuse error made unexpected provider call %q", call)
+				}
+			}
+			if _, err := w.provider.Get(t.Context(), "ccu-keep-0"); err != nil {
+				t.Errorf("ccu-keep-0 lookup = %v, want healthy machine preserved", err)
+			}
+			if rec, err := w.session.Recorded("ccu-keep-0"); err != nil || rec.Unverified {
+				t.Errorf("record = %+v, %v; want verified record preserved", rec, err)
+			}
+			again, err := claimWorkspace(t.Context(), w.session, "ccu-keep-0", "main")
+			if err != nil {
+				t.Fatalf("claim after transient error cleared = %v", err)
+			}
+			if again.Workspace != "ccu-keep-0" || again.Machine != "ccu-keep-0" || again.Allocation != allocationCreated {
+				t.Errorf("recovered claim = %+v, want reused ccu-keep-0", again)
+			}
+			w.free("ccu-keep-0")
+		})
+
+		t.Run("held warm spare/"+tt.name, func(t *testing.T) {
+			w := newWarmPool(t, "pool-a", "pool-b")
+			w.oneExecAtATime()
+			*w.session.Config.Orca.Pool.Ready = 2
+			standInFill(t)
+			if _, err := openPool(w.session).fill(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("REMOTE_HOME", w.local.Home("pool-a"))
+			if _, err := claimWorkspace(t.Context(), w.session, "lane-a", "main"); err != nil {
+				t.Fatal(err)
+			}
+			calls := len(w.provider.Calls())
+			flaky := &failingReuse{Fake: w.provider}
+			session := w.over(flaky)
+			session.Token = w.session.Token
+			session.Stderr = w.session.Stderr
+			tt.configure(session, flaky)
+			if _, err := claimWorkspace(t.Context(), session, "lane-a", "main"); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("claim = %v, want error containing %q", err, tt.wantErr)
+			}
+			for _, call := range w.provider.Calls()[calls:] {
+				if strings.HasPrefix(call, "destroy ") || strings.HasPrefix(call, "create ") {
+					t.Errorf("transient reuse error made unexpected provider call %q", call)
+				}
+			}
+			if _, err := w.provider.Get(t.Context(), "pool-a"); err != nil {
+				t.Errorf("pool-a lookup = %v, want healthy warm spare preserved", err)
+			}
+			if member := w.member("pool-a"); member.State != memberPrepared || member.Lane != "lane-a" {
+				t.Errorf("pool-a = %+v, want prepared for lane-a preserved", member)
+			}
+			if member := w.member("pool-b"); member.State != memberReady || member.Lane != "" {
+				t.Errorf("pool-b = %+v, want second spare untouched", member)
+			}
+			again, err := claimWorkspace(t.Context(), w.session, "lane-a", "main")
+			if err != nil {
+				t.Fatalf("claim after transient error cleared = %v", err)
+			}
+			if again.Workspace != "pool-a" || again.Machine != "pool-a" || again.Allocation != allocationWarm {
+				t.Errorf("recovered claim = %+v, want reused pool-a", again)
+			}
+			w.free("pool-a")
+			w.free("pool-b")
+			w.free("lane-a")
+		})
+	}
+}
+
+func TestPoolClaimReplacesWorkspaceOnUnusableReuseErrors(t *testing.T) {
+	t.Run("created workspace whose wake reports ErrNotFound", func(t *testing.T) {
+		w := newWarmPool(t)
+		standInFill(t)
+		if _, err := claimWorkspace(t.Context(), w.session, "ccu-gone-0", "main"); err != nil {
+			t.Fatal(err)
+		}
+		once := true
+		flaky := &failingReuse{
+			Fake: w.provider,
+			wakeErr: func(id string) error {
+				if id == "ccu-gone-0" && once {
+					once = false
+					return providers.ErrNotFound
+				}
+				return nil
+			},
+		}
+		session := w.over(flaky)
+		session.Token = w.session.Token
+		session.Stderr = w.session.Stderr
+		calls := len(w.provider.Calls())
+		claimed, err := claimWorkspace(t.Context(), session, "ccu-gone-0", "main")
+		if err != nil {
+			t.Fatalf("claim = %v, want ErrNotFound from Wake replaced", err)
+		}
+		if claimed.Workspace != "ccu-gone-0" || claimed.Machine != "ccu-gone-0" || claimed.Allocation != allocationCreated {
+			t.Errorf("claim = %+v, want recreated ccu-gone-0", claimed)
+		}
+		after := w.provider.Calls()[calls:]
+		if !slices.Contains(after, "destroy ccu-gone-0") || !slices.Contains(after, "create ccu-gone-0") {
+			t.Errorf("provider calls = %q, want destroy then create of ccu-gone-0", after)
+		}
+		w.free("ccu-gone-0")
+	})
+
+	t.Run("held warm spare whose wake reports ErrNotFound", func(t *testing.T) {
+		w := newWarmPool(t, "pool-a", "pool-b")
+		w.oneExecAtATime()
+		*w.session.Config.Orca.Pool.Ready = 2
+		standInFill(t)
+		if _, err := openPool(w.session).fill(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := claimWorkspace(t.Context(), w.session, "lane-a", "main"); err != nil {
+			t.Fatal(err)
+		}
+		flaky := &failingReuse{
+			Fake: w.provider,
+			wakeErr: func(id string) error {
+				if id == "pool-a" {
+					return providers.ErrNotFound
+				}
+				return nil
+			},
+		}
+		session := w.over(flaky)
+		session.Token = w.session.Token
+		session.Stderr = w.session.Stderr
+		claimed, err := claimWorkspace(t.Context(), session, "lane-a", "main")
+		if err != nil {
+			t.Fatalf("claim = %v, want ErrNotFound warm spare replaced with pool-b", err)
+		}
+		if claimed.Workspace != "pool-b" || claimed.Machine != "pool-b" || claimed.Allocation != allocationWarm {
+			t.Errorf("claim = %+v, want replacement warm pool-b", claimed)
+		}
+		if _, err := w.provider.Get(t.Context(), "pool-a"); !errors.Is(err, providers.ErrNotFound) {
+			t.Errorf("pool-a lookup = %v, want destroyed", err)
+		}
+		w.free("pool-a")
+		w.free("pool-b")
+		w.free("lane-a")
+	})
+
+	t.Run("created workspace whose checkout exits non-zero on a reachable box", func(t *testing.T) {
+		w := newWarmPool(t)
+		standInFill(t)
+		if _, err := claimWorkspace(t.Context(), w.session, "ccu-badgit-0", "main"); err != nil {
+			t.Fatal(err)
+		}
+		baseHandle := w.provider.Handle
+		failOnce := true
+		w.provider.Handle = func(id string, cmd []string, stdin []byte) providers.Result {
+			if id == "ccu-badgit-0" && failOnce && strings.Contains(strings.Join(cmd, " "), "git ") {
+				failOnce = false
+				return providers.Result{Stderr: []byte("fatal: corrupt repository"), ExitCode: 128}
+			}
+			return baseHandle(id, cmd, stdin)
+		}
+		calls := len(w.provider.Calls())
+		claimed, err := claimWorkspace(t.Context(), w.session, "ccu-badgit-0", "main")
+		if err != nil {
+			t.Fatalf("claim = %v, want box with non-zero checkout exit replaced", err)
+		}
+		if claimed.Workspace != "ccu-badgit-0" || claimed.Machine != "ccu-badgit-0" || claimed.Allocation != allocationCreated {
+			t.Errorf("claim = %+v, want recreated ccu-badgit-0", claimed)
+		}
+		after := w.provider.Calls()[calls:]
+		if !slices.Contains(after, "destroy ccu-badgit-0") || !slices.Contains(after, "create ccu-badgit-0") {
+			t.Errorf("provider calls = %q, want destroy then create of ccu-badgit-0", after)
+		}
+		w.free("ccu-badgit-0")
+	})
+
+	t.Run("ownedMachine refuses transient Get errors and accepts ErrNotFound", func(t *testing.T) {
+		w := newWarmPool(t)
+		if _, err := w.provider.Create(t.Context(), providers.Spec{Name: "ws-1", Labels: map[string]string{workspace.LabelWorkspace: "ws-1"}}); err != nil {
+			t.Fatal(err)
+		}
+		record := &workspace.Record{Name: "ws-1", Provider: "fake", Profile: "lean", Machine: "ws-1"}
+		if !ownedMachine(t.Context(), w.provider, record, "ws-1") {
+			t.Errorf("ownedMachine(matching) = false, want true")
+		}
+		if ownedMachine(t.Context(), w.provider, record, "other") {
+			t.Errorf("ownedMachine(mismatched) = true, want false")
+		}
+		transient := &observing{Fake: w.provider, on: "ws-1", err: errors.New("api answered 503")}
+		if ownedMachine(t.Context(), transient, record, "ws-1") {
+			t.Errorf("ownedMachine(transient 503) = true, want false")
+		}
+		missing := &observing{Fake: w.provider, on: "ws-1", err: providers.ErrNotFound}
+		if !ownedMachine(t.Context(), missing, record, "ws-1") {
+			t.Errorf("ownedMachine(ErrNotFound) = false, want true")
+		}
+	})
+}
+
+func TestUnusableReuse(t *testing.T) {
+	localExit := exec.Command("sh", "-c", "exit 1").Run()
+	if localExit == nil {
+		t.Fatal("sh -c 'exit 1' unexpectedly succeeded")
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	tests := []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want bool
+	}{
+		{"not recorded", t.Context(), workspace.ErrNotRecorded, true},
+		{"unverified record", t.Context(), workspace.ErrUnverified, true},
+		{"machine not found", t.Context(), providers.ErrNotFound, true},
+		{"remote non-zero exit", t.Context(), &workspace.ExitError{Code: 1}, true},
+		{"wrapped remote exit in phase error", t.Context(), &workspace.PhaseError{Phase: "checkout", Err: &workspace.ExitError{Code: 128}}, true},
+		{"local exec exit error", t.Context(), localExit, false},
+		{"local CLI CommandError", t.Context(), &providers.CommandError{Command: "sprite api", Result: providers.Result{ExitCode: 1}}, false},
+		{"child context deadline exceeded", t.Context(), &workspace.PhaseError{Phase: "checkout", Err: context.DeadlineExceeded}, false},
+		{"child context canceled", t.Context(), context.Canceled, false},
+		{"caller context canceled even with ExitError", canceled, &workspace.ExitError{Code: 1}, false},
+		{"transient provider error", t.Context(), errors.New("api answered 503"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := unusableReuse(tt.ctx, tt.err); got != tt.want {
+				t.Errorf("unusableReuse(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestPoolClaimSkipsCheckoutWhileAStepIsRunning(t *testing.T) {
+	startLiveStep := func(t *testing.T, home string) string {
+		t.Helper()
+		dir := filepath.Join(home, ".cc-remote", "steps", "s1")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pid"), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	t.Run("created workspace", func(t *testing.T) {
+		w := newWarmPool(t)
+		standInFill(t)
+		t.Setenv("REMOTE_HOME", w.local.Home("ccu-live-0"))
+		first, err := claimWorkspace(t.Context(), w.session, "ccu-live-0", "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := gitOutput(t, w.root, "rev-parse", "HEAD")
+		dirty := filepath.Join(w.root, "wip.txt")
+		if err := os.WriteFile(dirty, []byte("in progress"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		moved := moveOrigin(t, w.session.Config)
+		stepDir := startLiveStep(t, w.local.Home("ccu-live-0"))
+
+		calls := len(w.provider.Calls())
+		second, err := claimWorkspace(t.Context(), w.session, "ccu-live-0", "main")
+		if err != nil {
+			t.Fatalf("repeat claim with live step = %v", err)
+		}
+		if second.Workspace != first.Workspace || second.Machine != first.Machine || second.Allocation != allocationCreated {
+			t.Errorf("second claim = %+v, want %+v", second, first)
+		}
+		if head := gitOutput(t, w.root, "rev-parse", "HEAD"); head != before {
+			t.Errorf("HEAD = %s while step is live, want unchanged %s (not %s)", head, before, moved)
+		}
+		if _, err := os.Stat(dirty); err != nil {
+			t.Errorf("working tree file = %v, want untouched", err)
+		}
+		for _, call := range w.provider.Calls()[calls:] {
+			if strings.HasPrefix(call, "create ") || strings.HasPrefix(call, "destroy ") {
+				t.Errorf("repeat claim with live step made unexpected provider call %q", call)
+			}
+		}
+
+		if err := os.WriteFile(filepath.Join(stepDir, "exit"), []byte("0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		third, err := claimWorkspace(t.Context(), w.session, "ccu-live-0", "main")
+		if err != nil {
+			t.Fatalf("claim after step finished = %v", err)
+		}
+		if third.Workspace != first.Workspace || third.Machine != first.Machine {
+			t.Errorf("third claim = %+v, want %+v", third, first)
+		}
+		if head := gitOutput(t, w.root, "rev-parse", "HEAD"); head != moved {
+			t.Errorf("HEAD = %s after step finished, want moved ref %s", head, moved)
+		}
+		w.free("ccu-live-0")
+	})
+
+	t.Run("held warm spare", func(t *testing.T) {
+		w := newWarmPool(t, "pool-a")
+		standInFill(t)
+		if _, err := openPool(w.session).fill(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("REMOTE_HOME", w.local.Home("pool-a"))
+		first, err := claimWorkspace(t.Context(), w.session, "lane-a", "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := gitOutput(t, w.root, "rev-parse", "HEAD")
+		moved := moveOrigin(t, w.session.Config)
+		stepDir := startLiveStep(t, w.local.Home("pool-a"))
+
+		second, err := claimWorkspace(t.Context(), w.session, "lane-a", "main")
+		if err != nil {
+			t.Fatalf("repeat warm claim with live step = %v", err)
+		}
+		if second.Workspace != first.Workspace || second.Machine != first.Machine || second.Allocation != allocationWarm {
+			t.Errorf("second claim = %+v, want %+v", second, first)
+		}
+		if head := gitOutput(t, w.root, "rev-parse", "HEAD"); head != before {
+			t.Errorf("HEAD = %s while step is live, want unchanged %s (not %s)", head, before, moved)
+		}
+
+		if err := os.WriteFile(filepath.Join(stepDir, "exit"), []byte("0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := claimWorkspace(t.Context(), w.session, "lane-a", "main"); err != nil {
+			t.Fatalf("warm claim after step finished = %v", err)
+		}
+		if head := gitOutput(t, w.root, "rev-parse", "HEAD"); head != moved {
+			t.Errorf("HEAD = %s after step finished, want moved ref %s", head, moved)
+		}
+		w.free("pool-a")
+		w.free("lane-a")
 	})
 }
