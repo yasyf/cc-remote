@@ -1894,3 +1894,80 @@ func TestCreateAndWakeReturnBeforeHydrationWhileSuspendAndSaveWaitForIt(t *testi
 		t.Errorf("failed hydration still called stop=%d save=%d, want 0, 0", gotStops, gotSaves)
 	}
 }
+
+func TestWaitHydratedPollsAfterCreateAndWakeAndPropagatesErrors(t *testing.T) {
+	f := newFakeServer(t)
+	f.readyPolls = 1
+	f.hydratePolls = 3
+	p, sleeps := f.provider(t)
+
+	created, err := p.Create(t.Context(), providers.Spec{
+		Name:  "alpha",
+		Image: "cc-remote-lean-0123456789abcdef",
+		Size:  "large",
+	})
+	if err != nil {
+		t.Fatalf("Create = %v", err)
+	}
+	f.mu.Lock()
+	hydratedAfterCreate := f.sandboxes[created.ID].hydrated
+	f.mu.Unlock()
+	if hydratedAfterCreate {
+		t.Fatal("Create waited for hydration, want return on ready")
+	}
+	if err := p.WaitHydrated(t.Context(), created.ID); err != nil {
+		t.Fatalf("WaitHydrated after Create = %v", err)
+	}
+	f.mu.Lock()
+	hydratedAfterWait := f.sandboxes[created.ID].hydrated
+	f.mu.Unlock()
+	if !hydratedAfterWait {
+		t.Fatal("sandbox still unhydrated after WaitHydrated")
+	}
+
+	if err := p.Suspend(t.Context(), created.ID); err != nil {
+		t.Fatalf("Suspend = %v", err)
+	}
+	f.mu.Lock()
+	f.readyState = "idle"
+	f.mu.Unlock()
+	if err := p.Wake(t.Context(), created.ID); err != nil {
+		t.Fatalf("Wake = %v", err)
+	}
+	f.mu.Lock()
+	hydratedAfterWake := f.sandboxes[created.ID].hydrated
+	f.mu.Unlock()
+	if hydratedAfterWake {
+		t.Fatal("Wake waited for hydration, want return on idle")
+	}
+	if err := p.WaitHydrated(t.Context(), created.ID); err != nil {
+		t.Fatalf("WaitHydrated after Wake = %v", err)
+	}
+	f.mu.Lock()
+	hydratedAfterWakeWait := f.sandboxes[created.ID].hydrated
+	f.mu.Unlock()
+	if !hydratedAfterWakeWait {
+		t.Fatal("sandbox still unhydrated after WaitHydrated on Wake")
+	}
+	if len(*sleeps) == 0 {
+		t.Error("WaitHydrated performed no poll sleeps")
+	}
+
+	f.mu.Lock()
+	f.readyPolls = 0
+	f.readyState = "ready"
+	f.hydratePolls = 2
+	f.hydrateError = "lazy home failed"
+	f.mu.Unlock()
+	broken, err := p.Create(t.Context(), providers.Spec{
+		Name:  "beta",
+		Image: "cc-remote-lean-0123456789abcdef",
+		Size:  "large",
+	})
+	if err != nil {
+		t.Fatalf("Create(beta) = %v", err)
+	}
+	if err := p.WaitHydrated(t.Context(), broken.ID); err == nil || !strings.Contains(err.Error(), "lazy home failed") {
+		t.Fatalf("WaitHydrated(error) = %v, want lazy home failed", err)
+	}
+}
