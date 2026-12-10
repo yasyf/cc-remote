@@ -67,12 +67,6 @@ type fakeSnapshot struct {
 	polls    int
 }
 
-type fakeDeletion struct {
-	id     string
-	status string
-	polls  int
-}
-
 type fakePrompt struct {
 	id      string
 	convID  string
@@ -91,7 +85,6 @@ type fakeServer struct {
 	nextID            int
 	nextPID           int
 	sandboxes         map[string]*fakeSandbox
-	deletions         map[string]*fakeDeletion
 	snapshots         map[string]*fakeSnapshot
 	detached          map[string]map[int]*fakeDetached
 	prompts           map[string]map[string]*fakePrompt
@@ -129,7 +122,6 @@ func newFakeServer(t *testing.T) *fakeServer {
 		token:     "boat_test_token",
 		now:       time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC),
 		sandboxes: map[string]*fakeSandbox{},
-		deletions: map[string]*fakeDeletion{},
 		snapshots: map[string]*fakeSnapshot{},
 		detached:  map[string]map[int]*fakeDetached{},
 		prompts:   map[string]map[string]*fakePrompt{},
@@ -336,8 +328,6 @@ func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		f.handlePrompt(w, r, parts[1])
 	case len(parts) == 4 && parts[0] == "sandboxes" && parts[2] == "events" && parts[3] == "stream" && r.Method == http.MethodGet:
 		f.handleEventsStream(w, r, parts[1])
-	case len(parts) == 2 && parts[0] == "deletion-operations" && r.Method == http.MethodGet:
-		f.handleDeletionOp(w, parts[1])
 	case len(parts) == 1 && parts[0] == "saved-snapshots" && r.Method == http.MethodPost:
 		f.handleSaveSnapshot(w, r)
 	case len(parts) == 2 && parts[0] == "saved-snapshots" && r.Method == http.MethodGet:
@@ -542,31 +532,9 @@ func (f *fakeServer) handleDeleteSandbox(w http.ResponseWriter, r *http.Request,
 	}
 	delete(f.sandboxes, id)
 	opID := "bdop_" + strings.Repeat("a", 32-len(id)) + strings.ReplaceAll(id, "_", "0")
-	op := &fakeDeletion{id: opID, status: "pending", polls: 1}
-	f.deletions[opID] = op
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"ok":        true,
-		"operation": map[string]any{"id": op.id, "status": op.status, "stage": "removing"},
-	})
-}
-
-func (f *fakeServer) handleDeletionOp(w http.ResponseWriter, opID string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	op, ok := f.deletions[opID]
-	if !ok {
-		writeErr(w, http.StatusNotFound, "not_found", "missing operation")
-		return
-	}
-	if op.polls > 0 {
-		op.polls--
-	}
-	if op.polls == 0 {
-		op.status = "completed"
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"operation": map[string]any{"id": op.id, "status": op.status, "stage": op.status},
+		"operation": map[string]any{"id": opID, "status": "blocked", "stage": "waiting_for_uploads"},
 	})
 }
 
@@ -1969,5 +1937,20 @@ func TestWaitHydratedPollsAfterCreateAndWakeAndPropagatesErrors(t *testing.T) {
 	}
 	if err := p.WaitHydrated(t.Context(), broken.ID); err == nil || !strings.Contains(err.Error(), "lazy home failed") {
 		t.Fatalf("WaitHydrated(error) = %v, want lazy home failed", err)
+	}
+}
+
+func TestDestroyEndsOnceBoatAcceptsTheDeleteEvenWhileItsErasureIsBlocked(t *testing.T) {
+	f := newFakeServer(t)
+	p, _ := f.provider(t)
+	machine, err := p.Create(t.Context(), providers.Spec{Name: "alpha", Image: "cc-remote-lean-0123456789abcdef", Size: "large"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Destroy(t.Context(), machine.ID); err != nil {
+		t.Fatalf("Destroy(%s) = %v, want nil while the erasure is blocked", machine.ID, err)
+	}
+	if _, err := p.Get(t.Context(), machine.ID); !errors.Is(err, providers.ErrNotFound) {
+		t.Fatalf("Get(%s) after Destroy = %v, want ErrNotFound", machine.ID, err)
 	}
 }

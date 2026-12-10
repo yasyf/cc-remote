@@ -143,14 +143,6 @@ type createSandboxRequest struct {
 	Env        map[string]string `json:"env,omitempty"`
 }
 
-type deletionResponse struct {
-	Operation struct {
-		ID     string `json:"id"`
-		Status string `json:"status"`
-		Stage  string `json:"stage"`
-	} `json:"operation"`
-}
-
 type SavedSnapshot struct {
 	Name            string `json:"name"`
 	Status          string `json:"status"`
@@ -462,27 +454,13 @@ func (p *Provider) Extend(ctx context.Context, id string, by time.Duration) (tim
 }
 
 func (p *Provider) Destroy(ctx context.Context, id string) error {
-	var out deletionResponse
-	err := p.doJSON(ctx, http.MethodDelete, "/sandboxes/"+url.PathEscape(id), map[string]string{"X-Ascii-Confirm-Delete": id}, nil, &out)
+	err := p.doJSON(ctx, http.MethodDelete, "/sandboxes/"+url.PathEscape(id), map[string]string{"X-Ascii-Confirm-Delete": id}, nil, nil)
 	var status *StatusError
 	if errors.As(err, &status) && status.Status == http.StatusNotFound {
 		return fmt.Errorf("boat sandbox %s: %w", id, providers.ErrNotFound)
 	}
 	if err != nil {
 		return fmt.Errorf("destroy boat sandbox %s: %w", id, err)
-	}
-	if opID := out.Operation.ID; opID != "" {
-		for out.Operation.Status != "completed" {
-			if out.Operation.Status == "blocked" {
-				return fmt.Errorf("destroy boat sandbox %s: deletion operation %s is blocked", id, opID)
-			}
-			if err := p.sleep(ctx, pollInterval); err != nil {
-				return err
-			}
-			if err := p.doJSON(ctx, http.MethodGet, "/deletion-operations/"+url.PathEscape(opID), nil, nil, &out); err != nil {
-				return fmt.Errorf("poll deletion operation %s for boat sandbox %s: %w", opID, id, err)
-			}
-		}
 	}
 	return errors.Join(p.keys().remove(id), p.records().Remove(id))
 }
