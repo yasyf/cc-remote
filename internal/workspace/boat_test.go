@@ -936,8 +936,14 @@ func TestConfigureWaitsForHydrationAndSkipsProvidersWithoutHydration(t *testing.
 			run  func(context.Context) error
 		}{
 			{"reopen", func(ctx context.Context) error { _, err := session.Resume(ctx, "ws-hyd"); return err }},
-			{"refresh", func(ctx context.Context) error { _, err := session.Reuse(ctx, "ws-hyd", Source{Ref: "main"}); return err }},
-			{"provision", func(ctx context.Context) error { _, err := session.Create(ctx, "ws-hyd-err", Source{Ref: "main"}); return err }},
+			{"refresh", func(ctx context.Context) error {
+				_, err := session.Reuse(ctx, "ws-hyd", Source{Ref: "main"})
+				return err
+			}},
+			{"provision", func(ctx context.Context) error {
+				_, err := session.Create(ctx, "ws-hyd-err", Source{Ref: "main"})
+				return err
+			}},
 		} {
 			t.Run(tc.name+" hydration error", func(t *testing.T) {
 				fake.resetHydration("ws-hyd")
