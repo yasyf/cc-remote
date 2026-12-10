@@ -8,9 +8,11 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "docs/**", ".claude/**", "LICENSE"]
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, labeled]
+    paths-ignore: ["**.md", "docs/**", ".claude/**", "LICENSE"]
   schedule:
     - cron: "23 9 * * 1"
   workflow_dispatch:
