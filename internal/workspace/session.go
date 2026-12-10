@@ -1199,6 +1199,11 @@ func (s *Session) prepare(ctx context.Context, record *Record, env map[string]st
 
 func (s *Session) configure(ctx context.Context, record *Record, env map[string]string) error {
 	if err := s.timed(ctx, laneConfigure, "configure", record.Machine, func(ctx context.Context) error {
+		if hydrator, ok := s.Provider.(providers.Hydrator); ok {
+			if err := hydrator.WaitHydrated(ctx, record.Machine); err != nil {
+				return fmt.Errorf("waiting for %s to hydrate before configure: %w", record.Machine, err)
+			}
+		}
 		return s.Scripts.Configure(ctx, s.exec(record.Machine), env)
 	}); err != nil {
 		return err
