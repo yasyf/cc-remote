@@ -1056,7 +1056,7 @@ func TestPoolClaimFreshCancelReleasesSpareAndRetryTakesNext(t *testing.T) {
 			if id != "pool-a" {
 				return nil, false
 			}
-			if err := w.provider.Wake(t.Context(), id); err != nil {
+			if err := w.provider.Wake(ctx, id); err != nil {
 				t.Errorf("wake %s: %v", id, err)
 			}
 			cancel()
@@ -1384,10 +1384,10 @@ func TestPoolClaimFreshCancelRefusesOwnershipMismatch(t *testing.T) {
 				if id != "pool-a" {
 					return nil, false
 				}
-				if err := w.provider.Destroy(t.Context(), "pool-a"); err != nil {
+				if err := w.provider.Destroy(ctx, "pool-a"); err != nil {
 					t.Errorf("destroy pool-a: %v", err)
 				}
-				if _, err := w.provider.Create(t.Context(), providers.Spec{
+				if _, err := w.provider.Create(ctx, providers.Spec{
 					Name:   "pool-a",
 					Labels: map[string]string{workspace.LabelWorkspace: "foreign-owner", workspace.LabelPool: pool.key},
 				}); err != nil {
@@ -1446,10 +1446,10 @@ func TestPoolClaimFreshCancelRefusesOwnershipMismatch(t *testing.T) {
 				if id != "pool-a" {
 					return nil, false
 				}
-				if err := w.provider.Destroy(t.Context(), "pool-a"); err != nil {
+				if err := w.provider.Destroy(ctx, "pool-a"); err != nil {
 					t.Errorf("destroy pool-a: %v", err)
 				}
-				if _, err := w.provider.Create(t.Context(), providers.Spec{
+				if _, err := w.provider.Create(ctx, providers.Spec{
 					Name:   "pool-a",
 					Labels: map[string]string{workspace.LabelWorkspace: "pool-a", workspace.LabelPool: strings.Repeat("9", 64)},
 				}); err != nil {
@@ -1711,7 +1711,7 @@ func TestPoolClaimFreshCancelTransientLookupFailurePreservesCleanupAndRevalidate
 				if id != "pool-a" {
 					return nil, false
 				}
-				if err := w.provider.Wake(t.Context(), id); err != nil {
+				if err := w.provider.Wake(ctx, id); err != nil {
 					t.Errorf("wake %s: %v", id, err)
 				}
 				failGet = true
