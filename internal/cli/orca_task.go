@@ -1390,64 +1390,51 @@ func (s secrets) clear() {
 	clear(s.aws)
 }
 
+// captureKeys captures every configured key and refuses the launch on the first command that fails.
 func captureKeys(ctx context.Context, dir state.Dir, keys map[string][]string, agent orca.Agent) (secrets, error) {
+	return captureEach(ctx, dir, keys, agent, func(_ string, err error) error { return err })
+}
+
+// captureEach captures every configured key in turn. A command that fails goes to failed under its key's
+// name: a non-nil answer clears what was captured and ends the capture with it, nil leaves that key out.
+func captureEach(ctx context.Context, dir state.Dir, keys map[string][]string, agent orca.Agent, failed func(name string, err error) error) (secrets, error) {
 	var captured secrets
-	var err error
-	if command, ok := keys[agent.KeyProvider()]; ok {
-		if captured.key, err = captureKey(ctx, dir, command); err != nil {
+	line := func(ctx context.Context, dir state.Dir, command []string) ([]byte, error) {
+		return captureKey(ctx, dir, command)
+	}
+	aws := func(ctx context.Context, dir state.Dir, command []string) ([]byte, error) {
+		out, _, err := captureAWS(ctx, dir, command)
+		return out, err
+	}
+	for _, k := range []struct {
+		name, label string
+		into        *[]byte
+		capture     func(context.Context, state.Dir, []string) ([]byte, error)
+	}{
+		{agent.KeyProvider(), "", &captured.key, line},
+		{agent.JudgeKeyProvider(), "judge ", &captured.judge, line},
+		{config.KeyTypeSafe, "typesafe ", &captured.typesafe, line},
+		{config.KeyGitHub, "github ", &captured.github, line},
+		{config.KeyTrunk, "trunk ", &captured.trunk, line},
+		{config.KeyGemini, "gemini ", &captured.gemini, line},
+		{config.KeyGitHubLogin, "github_login ", &captured.githubLogin, line},
+		{config.KeyEnv, "env ", &captured.env, captureEnv},
+		{config.KeyAWS, "aws ", &captured.aws, aws},
+	} {
+		command, ok := keys[k.name]
+		if !ok {
+			continue
+		}
+		value, err := k.capture(ctx, dir, command)
+		if err == nil {
+			*k.into = value
+		} else if err = failed(k.name, fmt.Errorf("%s%w", k.label, err)); err != nil {
+			captured.clear()
 			return secrets{}, err
-		}
-	}
-	if command, ok := keys[agent.JudgeKeyProvider()]; ok {
-		if captured.judge, err = captureKey(ctx, dir, command); err != nil {
-			captured.clear()
-			return secrets{}, fmt.Errorf("judge %w", err)
-		}
-	}
-	if command, ok := keys[config.KeyTypeSafe]; ok {
-		if captured.typesafe, err = captureKey(ctx, dir, command); err != nil {
-			captured.clear()
-			return secrets{}, fmt.Errorf("typesafe %w", err)
-		}
-	}
-	if command, ok := keys[config.KeyGitHub]; ok {
-		if captured.github, err = captureKey(ctx, dir, command); err != nil {
-			captured.clear()
-			return secrets{}, fmt.Errorf("github %w", err)
-		}
-	}
-	if command, ok := keys[config.KeyTrunk]; ok {
-		if captured.trunk, err = captureKey(ctx, dir, command); err != nil {
-			captured.clear()
-			return secrets{}, fmt.Errorf("trunk %w", err)
-		}
-	}
-	if command, ok := keys[config.KeyGemini]; ok {
-		if captured.gemini, err = captureKey(ctx, dir, command); err != nil {
-			captured.clear()
-			return secrets{}, fmt.Errorf("gemini %w", err)
-		}
-	}
-	if command, ok := keys[config.KeyGitHubLogin]; ok {
-		if captured.githubLogin, err = captureKey(ctx, dir, command); err != nil {
-			captured.clear()
-			return secrets{}, fmt.Errorf("github_login %w", err)
-		}
-	}
-	if command, ok := keys[config.KeyEnv]; ok {
-		if captured.env, err = captureEnv(ctx, dir, command); err != nil {
-			captured.clear()
-			return secrets{}, fmt.Errorf("env %w", err)
 		}
 	}
 	if _, ok := keys[config.KeyGitHubApp]; ok {
 		captured.githubApp = []byte(orca.GitHubAppFile)
-	}
-	if command, ok := keys[config.KeyAWS]; ok {
-		if captured.aws, _, err = captureAWS(ctx, dir, command); err != nil {
-			captured.clear()
-			return secrets{}, fmt.Errorf("aws %w", err)
-		}
 	}
 	return captured, nil
 }

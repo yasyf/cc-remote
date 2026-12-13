@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`cc-remote keys push --only github,aws` pushes just the named `orca.keys`, so a machine that runs one build or test gets only the keys the build reads, not every key a worker gets.**
 
 ### Fixed
+- **`cc-remote keys push` pushes every key whose command succeeds and names each one that failed under `missing` in its JSON, with why, instead of exiting 1 on the first failure.** One failing command, such as a GitHub App mint that fails for five minutes or an SSM read, kept every machine a caller launched from starting; only the agent's own Claude key still refuses the push. A missing AWS session or GitHub App token leaves the one an earlier push wrote, so a failed renewal keeps the machine on it until it expires. A push with any key missing writes the exports only to a machine that has none yet for the same keys, which `keys.env` now names on its first line, so a renewal whose `github`, `env` or other command fails leaves a running machine on its earlier exports instead of dropping that key, and never keeps exports an earlier push for other keys wrote. Callers should install a ccu that reads `missing` before this release; an older ccu treats a reply with no `expires` as never needing a renewal.
 - **Boat workspaces wait for hydration before `configure` starts services.** Starting services while Boat's lazyfs FUSE view was still mounted on `/home/user` left `capt-hookd`, `cc-orchestrate`, and `codex-ask` bound to sockets under the retired tree once the real home swapped in, causing `ECONNREFUSED` for later sessions. `configure` now waits on `WaitHydrated` for providers that report hydration, while Boat creates and wakes that do not configure and providers without hydration are not delayed.
 - **`cc-remote destroy` of a Boat box succeeds once Boat accepts the delete, since the box is gone from Boat at that moment and only its stored data is erased later. It no longer waits on that erasure, which Boat marks `blocked` while a newer snapshot or fork still reads the data, so a destroy that removed its box no longer exits 1.**
 - **A step on a Boat box rides through an error the Boat API sends mid-attach, such as `box_unresponsive` or a database pool timeout: it waits 5 s and follows again from the byte it holds, and gives up after 120 errors in a row with no new output (how long that takes varies with how fast each error arrives), so a short outage no longer ends the step with exit 1 while its command keeps running.**
@@ -285,6 +286,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   finds its merge base. A blobless profile can keep a warm pool too.
 
 ### Security
+- **Builds use Go 1.26.12.** Go 1.26.11's `net/http` carries three advisories, among them
+  [GO-2026-7049](https://pkg.go.dev/vuln/GO-2026-7049), which the Sprite provider,
+  the tailnet client and the AWS key store reach, and 1.26.12 fixes them. `golang.org/x/net` moves to
+  v0.64.0 for [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052), which the payload URL server reaches.
 - **Builds use Go 1.26.11.** Go 1.26.10's `net/http` carries
   [GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859), which the Sprite and
   Namespace providers, the tailnet client and the image host all reach, and

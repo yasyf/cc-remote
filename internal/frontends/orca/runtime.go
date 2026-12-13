@@ -364,6 +364,18 @@ func (a Agent) KeysEnv(k Keys) []byte {
 
 const awsKeysScript = `tmp=$(mktemp ` + awsKeysFile + `.XXXXXX) && { echo "[default]"; for pair in AccessKeyId:aws_access_key_id SecretAccessKey:aws_secret_access_key SessionToken:aws_session_token; do printf '%s\n' "$(sed -n "s/.*\"${pair%%:*}\":\"\([^\"]*\)\".*/${pair#*:} = \1/p" ` + awsFile + `)"; done; } > "$tmp" && mv "$tmp" ` + awsKeysFile
 
+// KeysHeader is the first line of an exports file, naming the orca.keys it was written for.
+func KeysHeader(names []string) string {
+	return "# cc-remote keys: " + strings.Join(names, ",")
+}
+
+// KeptKeysScript writes the exports only where no earlier push for the same keys, under header, left them,
+// so a push that leaves out a failing key never takes that key off a machine already running with it and
+// never keeps exports a push for other keys wrote.
+func KeptKeysScript(header string) string {
+	return `if [ "$(head -n 1 ` + KeysFile + ` 2>/dev/null)" = '` + header + `' ]; then cat > /dev/null; else ` + KeysScript + `; fi`
+}
+
 func memoryScript(file string) string {
 	return `umask 077 && mkdir -p ` + memoryDir + ` && tmp=$(mktemp ` + file + `.XXXXXX) && cat > "$tmp" && mv "$tmp" ` + file
 }
