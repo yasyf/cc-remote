@@ -416,6 +416,9 @@ func (p *orcaPool) claim(ctx context.Context, lane, ref string) (*orcaMember, fu
 	if err != nil {
 		return nil, nil, err
 	}
+	slices.SortFunc(members, func(a, b *orcaMember) int {
+		return cmp.Or(b.UpdatedAt.Compare(a.UpdatedAt), b.CreatedAt.Compare(a.CreatedAt), strings.Compare(a.Name, b.Name))
+	})
 	var unanswered []error
 	answered := false
 	for _, listed := range members {
