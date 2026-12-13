@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -49,7 +50,7 @@ func (m *keysMachine) Exec(ctx context.Context, _ string, cmd []string, stdin io
 	run := exec.CommandContext(ctx, "sh", "-c", script)
 	run.Stdin = stdin
 	err := run.Run()
-	if exit, ok := err.(*exec.ExitError); ok {
+	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) {
 		return providers.Result{ExitCode: exit.ExitCode()}, nil
 	}
 	return providers.Result{}, err
