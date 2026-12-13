@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -38,8 +40,10 @@ func newKeysPushCmd() *cobra.Command {
 print to /dev/shm/cc-remote on the machine, never to its disk: the exports every step sources before its
 command, the AWS session and the GitHub App token. A key whose command fails is left out and named under
 "missing" with why, and the rest are pushed, so one failing command never keeps a machine from starting;
-only the Claude key the machine's agent signs in with refuses the push. A missing AWS session or GitHub
-App token leaves the one an earlier push wrote. It prints JSON naming the machine and, when a key
+only the Claude key the machine's agent signs in with refuses the push. A failing command never replaces
+what an earlier push wrote: a missing AWS session or GitHub App token leaves the earlier one, and with any
+key missing the exports are written only to a machine that has none yet for the same keys, so a failing
+command never takes a working key off a running machine. It prints JSON naming the machine and, when a key
 expires, the earliest expiry, so the caller pushes again before then; a second push replaces the first.
 --only pushes just the named orca.keys, so a machine that runs one build gets only what the build reads.`,
 		Args: cobra.ExactArgs(1),
@@ -130,16 +134,22 @@ func pushKeys(ctx context.Context, provider providers.Provider, dir state.Dir, k
 		}
 	}
 	_, aws := keys[config.KeyAWS]
-	env := agent.KeysEnv(orca.Keys{
+	exports := agent.KeysEnv(orca.Keys{
 		Key: captured.key, Judge: captured.judge, TypeSafe: captured.typesafe, GitHub: captured.github,
 		Name: []byte(launcher.name), Email: []byte(launcher.email), Trunk: captured.trunk, Gemini: captured.gemini,
 		Env: captured.env, GitHubApp: len(captured.githubApp) > 0, AWS: aws,
 	})
+	header := orca.KeysHeader(slices.Sorted(maps.Keys(keys)))
+	env := append([]byte(header+"\n"), exports...)
+	clear(exports)
 	defer clear(env)
+	script := orca.KeysScript
 	if len(missing) == 0 {
 		missing = nil
+	} else {
+		script = orca.KeptKeysScript(header)
 	}
-	return expires, missing, pushScript(ctx, provider, machine, orca.KeysScript, env)
+	return expires, missing, pushScript(ctx, provider, machine, script, env)
 }
 
 // captureAppJSON runs the github_app command and reads the expiry from the token JSON it prints.
