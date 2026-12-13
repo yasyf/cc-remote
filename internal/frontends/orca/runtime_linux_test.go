@@ -31,9 +31,10 @@ func TestAgentCommandPointsCcxAtTheGitHubAppTokenFileKeepWrites(t *testing.T) {
 			_ = os.Remove(file)
 			if tt.written != "" {
 				keep := exec.Command("sh", "-c", orca.GitHubAppScript)
+				keep.Env = isolatedEnv(t.TempDir(), fixturePATH(""))
 				keep.Stdin = strings.NewReader(tt.written)
-				if out, err := keep.CombinedOutput(); err != nil {
-					t.Fatalf("keep's write: %v: %s", err, out)
+				if err := keep.Run(); err != nil {
+					t.Fatal(safeExecFailure("keep's write", err))
 				}
 			}
 			agent := orca.Agent{Kind: tt.kind, Model: "m", Effort: "e"}
@@ -48,7 +49,7 @@ func TestAgentCommandPointsCcxAtTheGitHubAppTokenFileKeepWrites(t *testing.T) {
 				t.Fatal(err)
 			}
 			cmd := exec.Command("sh", "-c", agent.Command(dir, orca.ShellPolicy{}))
-			cmd.Env = append(withoutCredentials(), "PATH="+bin+":"+os.Getenv("PATH"), "CCX_GITHUB_APP_TOKEN_FILE=stale", "app=stale")
+			cmd.Env = isolatedEnv(t.TempDir(), fixturePATH(bin), "CCX_GITHUB_APP_TOKEN_FILE=stale", "app=stale")
 			go func() {
 				fifo, err := os.OpenFile(filepath.Join(dir, "key"), os.O_WRONLY, 0)
 				if err != nil {
@@ -59,10 +60,10 @@ func TestAgentCommandPointsCcxAtTheGitHubAppTokenFileKeepWrites(t *testing.T) {
 			}()
 			out, err := cmd.Output()
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal(safeExecFailure("github app worker command", err))
 			}
-			if got := strings.TrimSpace(string(out)); got != tt.want {
-				t.Errorf("worker saw %q, want %q", got, tt.want)
+			if msg := safeFieldsMismatch("github app worker output", strings.TrimSpace(string(out)), tt.want, "|", []string{"CCX_GITHUB_APP_TOKEN_FILE", "token", "mode", "app"}); msg != "" {
+				t.Error(msg)
 			}
 		})
 	}
@@ -104,10 +105,10 @@ printf '%s|%s|%s|%s|%s|%s\n' "${AWS_CONFIG_FILE-unset}" "$(sh -c "$process" 2>/d
 			}
 			command := agent.Command(dir, orca.ShellPolicy{})
 			if strings.Contains(command, "ASIA-sentinel") {
-				t.Errorf("the command text carries the session: %s", command)
+				t.Error("the command text carried the synthetic session value")
 			}
 			cmd := exec.Command("sh", "-c", command)
-			cmd.Env = append(withoutCredentials(), "PATH="+bin+":"+os.Getenv("PATH"), "AWS_CONFIG_FILE=stale", "aws=stale")
+			cmd.Env = isolatedEnv(t.TempDir(), fixturePATH(bin), "AWS_CONFIG_FILE=stale", "aws=stale")
 			go func() {
 				fifo, err := os.OpenFile(filepath.Join(dir, "key"), os.O_WRONLY, 0)
 				if err != nil {
@@ -118,10 +119,10 @@ printf '%s|%s|%s|%s|%s|%s\n' "${AWS_CONFIG_FILE-unset}" "$(sh -c "$process" 2>/d
 			}()
 			out, err := cmd.Output()
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal(safeExecFailure("aws worker command", err))
 			}
-			if got := strings.TrimSpace(string(out)); got != tt.want {
-				t.Errorf("worker saw %q, want %q", got, tt.want)
+			if msg := safeFieldsMismatch("aws worker output", strings.TrimSpace(string(out)), tt.want, "|", []string{"AWS_CONFIG_FILE", "credential_process", "mode", "aws", "AWS_SHARED_CREDENTIALS_FILE", "credentials"}); msg != "" {
+				t.Error(msg)
 			}
 		})
 	}

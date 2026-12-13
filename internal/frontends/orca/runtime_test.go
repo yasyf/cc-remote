@@ -77,9 +77,7 @@ func TestParseReadyChecksTheListenerAndTheAdvertisedPortApart(t *testing.T) {
 }
 
 func TestProbeScriptWaitsForTheRunningRuntimeWithoutStartingOne(t *testing.T) {
-	if out, err := exec.Command("sh", "-n", "-c", orca.ProbeScript).CombinedOutput(); err != nil {
-		t.Fatalf("probe script does not parse: %v: %s", err, out)
-	}
+	assertShellSyntax(t, "probe script", orca.ProbeScript)
 	for _, launch := range []string{"serve.sh", "setsid", "services create", "nohup", " serve "} {
 		if strings.Contains(orca.ProbeScript, launch) {
 			t.Errorf("the probe script carries %q, which could start a runtime", launch)
@@ -139,9 +137,9 @@ func TestFirstUseCheckRefusesAnyEarlierRuntimeState(t *testing.T) {
 			home := t.TempDir()
 			tt.before(t, home)
 			check := exec.Command("sh", "-c", "set -eu\n"+orca.FirstUseCheck)
-			check.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
+			check.Env = isolatedEnv(home, fixturePATH(""))
 			if err := check.Run(); (err == nil) != tt.unused {
-				t.Errorf("first-use check = %v, want unused %t", err, tt.unused)
+				t.Errorf("first-use check ok=%t, want unused=%t", err == nil, tt.unused)
 			}
 			if _, err := os.Lstat(filepath.Join(home, ".cc-remote", "orca")); tt.unused && !os.IsNotExist(err) {
 				t.Errorf("the check created runtime state: %v", err)
@@ -252,7 +250,7 @@ func startLauncher(t *testing.T, home string, runtime orca.Runtime, scripts map[
 		t.Fatal(err)
 	}
 	launch := exec.Command("sh", "-c", runtime.Launcher())
-	launch.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
+	launch.Env = isolatedEnv(home, fixturePATH(""))
 	launch.Stderr = stderr
 	launch.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := launch.Start(); err != nil {
@@ -277,7 +275,7 @@ func awaitFile(t *testing.T, path, want string) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%s holds %q, want %q", path, got, want)
+			t.Fatal(safeMismatch(filepath.Base(path), string(got), want))
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -308,18 +306,18 @@ func TestRuntimeLauncherRestartsTheRuntimeWithBackoff(t *testing.T) {
 	})
 	awaitFile(t, filepath.Join(home, "runs"), "9\n")
 	delays := []string{"1", "2", "4", "8", "16", "30", "30", "1"}
-	if got, want := readFile(t, filepath.Join(home, "slept")), strings.Join(delays, "\n")+"\n"; got != want {
-		t.Errorf("the launcher slept %q between runs, want %q: doubling from 1s, capped at 30s, back to 1s after a 60s run", got, want)
+	if msg := safeMismatch("launcher sleep log", readFile(t, filepath.Join(home, "slept")), strings.Join(delays, "\n")+"\n"); msg != "" {
+		t.Error(msg)
 	}
 	var lines strings.Builder
 	for _, delay := range delays {
 		lines.WriteString("cc-remote: the Orca runtime exited 3; starting it again in " + delay + "s\n")
 	}
-	if got := readFile(t, stderr); got != lines.String() {
-		t.Errorf("stderr = %q, want %q", got, lines.String())
+	if msg := safeMismatch("launcher stderr", readFile(t, stderr), lines.String()); msg != "" {
+		t.Error(msg)
 	}
-	if got := readFile(t, filepath.Join(home, ".cc-remote", "orca", "serve.log")); got != lines.String() {
-		t.Errorf("serve.log = %q, want %q", got, lines.String())
+	if msg := safeMismatch("launcher serve.log", readFile(t, filepath.Join(home, ".cc-remote", "orca", "serve.log")), lines.String()); msg != "" {
+		t.Error(msg)
 	}
 }
 
@@ -339,8 +337,8 @@ func TestRuntimeLauncherKeepsSessionsAcrossARestart(t *testing.T) {
 	if err := syscall.Kill(session, 0); err != nil {
 		t.Errorf("the session the first run started is gone after the restart: %v", err)
 	}
-	if got, want := readFile(t, stderr), "cc-remote: the Orca runtime exited 9; starting it again in 1s\n"; got != want {
-		t.Errorf("stderr = %q, want %q", got, want)
+	if msg := safeMismatch("launcher stderr", readFile(t, stderr), "cc-remote: the Orca runtime exited 9; starting it again in 1s\n"); msg != "" {
+		t.Error(msg)
 	}
 }
 
@@ -371,11 +369,11 @@ func TestRuntimeLauncherNamesAFullDisk(t *testing.T) {
 				".cc-remote/orca/serve.log": tt.earlier,
 			})
 			awaitFile(t, filepath.Join(home, "runs"), "2\n")
-			if got := readFile(t, stderr); got != tt.want {
-				t.Errorf("stderr = %q, want %q", got, tt.want)
+			if msg := safeMismatch("launcher stderr", readFile(t, stderr), tt.want); msg != "" {
+				t.Error(msg)
 			}
 			if got := readFile(t, filepath.Join(home, ".cc-remote", "orca", "serve.log")); !strings.HasSuffix(got, tt.want) {
-				t.Errorf("serve.log = %q, want it to end with %q", got, tt.want)
+				t.Errorf("launcher serve.log suffix mismatch (got %d bytes, want suffix %d bytes; output redacted)", len(got), len(tt.want))
 			}
 		})
 	}
@@ -416,9 +414,7 @@ func TestRuntimeEnsureScript(t *testing.T) {
 					t.Errorf("script has %q:\n%s", word, script)
 				}
 			}
-			if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
-				t.Errorf("sh -n: %v: %s", err, out)
-			}
+			assertShellSyntax(t, "ensure script", script)
 		})
 	}
 	t.Run("systemd", func(t *testing.T) {
@@ -441,17 +437,13 @@ func TestRuntimeEnsureScript(t *testing.T) {
 				t.Errorf("systemd script has %q:\n%s", forbid, script)
 			}
 		}
-		if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
-			t.Errorf("sh -n: %v: %s", err, out)
-		}
+		assertShellSyntax(t, "systemd ensure script", script)
 		r.Restart = true
 		restarted := r.EnsureScript()
 		if !strings.Contains(restarted, "systemctl --user restart cc-remote-orca.service") {
 			t.Errorf("systemd restart script lacks restart:\n%s", restarted)
 		}
-		if out, err := exec.Command("sh", "-n", "-c", restarted).CombinedOutput(); err != nil {
-			t.Errorf("sh -n restart: %v: %s", err, out)
-		}
+		assertShellSyntax(t, "systemd restart ensure script", restarted)
 	})
 }
 
@@ -491,7 +483,7 @@ func TestRuntimeEnsureScriptCountsAnExistingServiceAsCreated(t *testing.T) {
 			}
 			runtime := orca.Runtime{Entry: "tools/AppRun", Port: 7001, Supervised: true, Restart: tt.restart}
 			cmd := exec.Command("sh", "-c", strings.ReplaceAll(runtime.EnsureScript(), "/.sprite/bin/sprite-env", filepath.Join(fakes, "sprite-env")))
-			cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
+			cmd.Env = isolatedEnv(home, fixturePATH(""))
 			var stderr strings.Builder
 			cmd.Stderr = &stderr
 			out, err := cmd.Output()
@@ -504,16 +496,20 @@ func TestRuntimeEnsureScriptCountsAnExistingServiceAsCreated(t *testing.T) {
 				want, ready = append(want, "services restart cc-remote-orca"), "ws://fresh:7001"
 			}
 			if calls := strings.Split(strings.TrimSuffix(readFile(t, filepath.Join(fakes, "calls")), "\n"), "\n"); !slices.Equal(calls, want) {
-				t.Errorf("sprite-env saw %q, want %q", calls, want)
+				t.Errorf("sprite-env calls mismatch (got %d calls, want %d calls; output redacted)", len(calls), len(want))
 			}
 			if tt.wantErr {
-				if err == nil || !strings.Contains(stderr.String(), "curl: (22) The requested URL returned error: 409") {
-					t.Errorf("ensure = %v, stderr %q; want the refused create's failure", err, stderr.String())
+				has409 := strings.Contains(stderr.String(), "curl: (22) The requested URL returned error: 409")
+				if err == nil || !has409 {
+					t.Errorf("ensure error=%t has409=%t (stderr %d bytes); want refused create failure", err != nil, has409, stderr.Len())
 				}
 				return
 			}
-			if err != nil || string(out) != readyLine(ready)+"\n" {
-				t.Errorf("ensure = %v, printed %q, stderr %q; want the ready line advertising %s", err, out, stderr.String(), ready)
+			if err != nil {
+				t.Fatal(safeExecFailure("ensure script", err))
+			}
+			if msg := safeMismatch("ensure output", string(out), readyLine(ready)+"\n"); msg != "" {
+				t.Error(msg)
 			}
 		})
 	}
@@ -692,7 +688,7 @@ func TestAgentCommandReadsTheKeyOnceAndExecsTheWorker(t *testing.T) {
 				t.Fatalf("worker command relies on the terminal's configured shell: %s", command)
 			}
 			cmd := exec.Command("sh", "-c", command)
-			cmd.Env = append(slices.DeleteFunc(os.Environ(), func(pair string) bool { return strings.HasPrefix(pair, "DISABLE_AUTOUPDATER=") }), "PATH="+bin+":"+os.Getenv("PATH"), tt.cleared+"=oauth-token", tt.variable+"=stale")
+			cmd.Env = isolatedEnv(t.TempDir(), fixturePATH(bin), tt.cleared+"=oauth-token", tt.variable+"=stale")
 			go func() {
 				fifo, err := os.OpenFile(filepath.Join(dir, "key"), os.O_WRONLY, 0)
 				if err != nil {
@@ -703,11 +699,11 @@ func TestAgentCommandReadsTheKeyOnceAndExecsTheWorker(t *testing.T) {
 			}()
 			out, err := cmd.Output()
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal(safeExecFailure("worker command", err))
 			}
 			want := "sk-test-key|unset|" + tt.agent.Kind + "|" + tt.updater + "|lane 'a'|" + tt.agent.Argv(orca.ShellPolicy{})[1] + "\n"
-			if string(out) != want {
-				t.Errorf("worker saw %q, want %q", out, want)
+			if msg := safeFieldsMismatch("worker output", string(out), want, "|", []string{tt.variable, tt.cleared, "CAPT_HOOK_ACTOR_JUDGE", "DISABLE_AUTOUPDATER", "CLAUDE_LONG_RUNNING_LANE", "argv[1]"}); msg != "" {
+				t.Error(msg)
 			}
 			if _, err := os.Stat(dir); !os.IsNotExist(err) {
 				t.Errorf("the key directory survived: %v", err)
@@ -775,7 +771,7 @@ func TestAgentCommandHandsEachActorOnlyItsDeliveredJudgeKey(t *testing.T) {
 				}
 			}
 			cmd := exec.Command("sh", "-c", agent.Command(dir, orca.ShellPolicy{}))
-			cmd.Env = append(append(withoutCredentials(), stale...), "PATH="+bin+":"+os.Getenv("PATH"), "CODEX_HOME="+t.TempDir())
+			cmd.Env = isolatedEnv(t.TempDir(), fixturePATH(bin), append(slices.Clone(stale), "CODEX_HOME="+t.TempDir())...)
 			go func() {
 				fifo, err := os.OpenFile(filepath.Join(dir, "key"), os.O_WRONLY, 0)
 				if err != nil {
@@ -786,10 +782,10 @@ func TestAgentCommandHandsEachActorOnlyItsDeliveredJudgeKey(t *testing.T) {
 			}()
 			out, err := cmd.Output()
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal(safeExecFailure("judge key worker command", err))
 			}
-			if got := strings.TrimSpace(string(out)); got != tt.want {
-				t.Errorf("worker saw %q, want %q", got, tt.want)
+			if msg := safeFieldsMismatch("judge key worker output", strings.TrimSpace(string(out)), tt.want, "|", append(slices.Clone(names), "GIT_CONFIG_VALUE_3")); msg != "" {
+				t.Error(msg)
 			}
 			if _, err := os.Stat(dir); !os.IsNotExist(err) {
 				t.Errorf("the key directory survived: %v", err)
@@ -831,10 +827,10 @@ func TestClaudeCommandSignsCodexInWithTheJudgeKey(t *testing.T) {
 			}
 			command := agent.Command(dir, orca.ShellPolicy{})
 			if strings.Contains(command, "sk-judge-key") {
-				t.Errorf("the command text carries the judge key: %s", command)
+				t.Error("the command text carried the synthetic judge key")
 			}
 			cmd := exec.Command("sh", "-c", command)
-			cmd.Env = append(withoutCredentials(), "PATH="+bin+":/usr/bin:/bin", "CODEX_HOME="+t.TempDir())
+			cmd.Env = isolatedEnv(t.TempDir(), bin+":/usr/bin:/bin", "CODEX_HOME="+t.TempDir())
 			go func() {
 				fifo, err := os.OpenFile(filepath.Join(dir, "key"), os.O_WRONLY, 0)
 				if err != nil {
@@ -845,10 +841,10 @@ func TestClaudeCommandSignsCodexInWithTheJudgeKey(t *testing.T) {
 			}()
 			out, err := cmd.Output()
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal(safeExecFailure("codex login worker command", err))
 			}
-			if got := strings.TrimSpace(string(out)); got != tt.want {
-				t.Errorf("codex login saw %q, want %q", got, tt.want)
+			if msg := safeFieldsMismatch("codex login output", strings.TrimSpace(string(out)), tt.want, "|", []string{"argv", "stdin"}); msg != "" {
+				t.Error(msg)
 			}
 		})
 	}
@@ -885,10 +881,11 @@ func TestAgentCommandGivesEveryWorkerTheLaunchersGitIdentityOverTheMachinesOwn(t
 			}
 			command := agent.Command(dir, orca.ShellPolicy{})
 			if strings.Contains(command, "Ada O") || strings.Contains(command, "ada@example.test") {
-				t.Errorf("the command text carries the identity: %s", command)
+				t.Error("the command text carried the synthetic git identity")
 			}
 			cmd := exec.Command("sh", "-c", command)
-			cmd.Env = append(withoutCredentials(), "PATH="+bin+":"+os.Getenv("PATH"), "GIT_CONFIG_GLOBAL="+machine, "GIT_CONFIG_NOSYSTEM=1", "name=stale", "email=stale")
+			cmd.Dir = t.TempDir()
+			cmd.Env = isolatedEnv(t.TempDir(), fixturePATH(bin), "GIT_CONFIG_GLOBAL="+machine, "GIT_CONFIG_NOSYSTEM=1", "name=stale", "email=stale")
 			go func() {
 				fifo, err := os.OpenFile(filepath.Join(dir, "key"), os.O_WRONLY, 0)
 				if err != nil {
@@ -899,10 +896,10 @@ func TestAgentCommandGivesEveryWorkerTheLaunchersGitIdentityOverTheMachinesOwn(t
 			}()
 			out, err := cmd.Output()
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal(safeExecFailure("git identity worker command", err))
 			}
-			if got := strings.TrimSpace(string(out)); got != tt.want {
-				t.Errorf("worker saw %q, want %q", got, tt.want)
+			if msg := safeFieldsMismatch("git identity output", strings.TrimSpace(string(out)), tt.want, "|", []string{"user.name", "user.email", "GIT_CONFIG_COUNT", "shell locals"}); msg != "" {
+				t.Error(msg)
 			}
 		})
 	}
@@ -932,10 +929,10 @@ func TestAgentCommandSavesTheLaunchersGitHubLoginWhereGhReadsIt(t *testing.T) {
 			}
 			command := agent.Command(dir, orca.ShellPolicy{})
 			if strings.Contains(command, "ada-launcher") {
-				t.Errorf("the command text carries the login: %s", command)
+				t.Error("the command text carried the synthetic login")
 			}
 			cmd := exec.Command("sh", "-c", command)
-			cmd.Env = append(withoutCredentials(), "PATH="+bin+":"+os.Getenv("PATH"), "GH_CONFIG_DIR="+t.TempDir(), "login=stale")
+			cmd.Env = isolatedEnv(t.TempDir(), fixturePATH(bin), "GH_CONFIG_DIR="+t.TempDir(), "login=stale")
 			go func() {
 				fifo, err := os.OpenFile(filepath.Join(dir, "key"), os.O_WRONLY, 0)
 				if err != nil {
@@ -946,10 +943,10 @@ func TestAgentCommandSavesTheLaunchersGitHubLoginWhereGhReadsIt(t *testing.T) {
 			}()
 			out, err := cmd.Output()
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal(safeExecFailure("gh login worker command", err))
 			}
-			if got := strings.TrimSpace(string(out)); got != tt.want {
-				t.Errorf("worker saw %q, want %q", got, tt.want)
+			if msg := safeFieldsMismatch("gh login output", strings.TrimSpace(string(out)), tt.want, "|", []string{"gh user", "login"}); msg != "" {
+				t.Error(msg)
 			}
 		})
 	}
@@ -979,10 +976,10 @@ func TestAgentCommandExportsTheEnvLinesAssignments(t *testing.T) {
 			}
 			command := agent.Command(dir, orca.ShellPolicy{})
 			if strings.Contains(command, "Fw+tok") {
-				t.Errorf("the command text carries an assignment: %s", command)
+				t.Error("the command text carried a synthetic env assignment")
 			}
 			cmd := exec.Command("sh", "-c", command)
-			cmd.Env = append(withoutCredentials(), "PATH="+bin+":"+os.Getenv("PATH"), "GH_CONFIG_DIR="+t.TempDir(), "environment=stale")
+			cmd.Env = isolatedEnv(t.TempDir(), fixturePATH(bin), "GH_CONFIG_DIR="+t.TempDir(), "environment=stale")
 			go func() {
 				fifo, err := os.OpenFile(filepath.Join(dir, "key"), os.O_WRONLY, 0)
 				if err != nil {
@@ -993,10 +990,10 @@ func TestAgentCommandExportsTheEnvLinesAssignments(t *testing.T) {
 			}()
 			out, err := cmd.Output()
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal(safeExecFailure("env assignments worker command", err))
 			}
-			if got := strings.TrimSpace(string(out)); got != tt.want {
-				t.Errorf("worker saw %q, want %q", got, tt.want)
+			if msg := safeFieldsMismatch("env assignments output", strings.TrimSpace(string(out)), tt.want, "|", []string{"DOOR_TOKEN", "CI_DOOR_URL", "environment"}); msg != "" {
+				t.Error(msg)
 			}
 		})
 	}
@@ -1038,7 +1035,7 @@ func TestCodexCommandKeepsTheActorKeysBesideItsToolPolicy(t *testing.T) {
 				t.Fatal(err)
 			}
 			cmd := exec.Command("sh", "-c", agent.Command(dir, tt.policy))
-			cmd.Env = append(withoutCredentials(), "PATH="+bin+":"+os.Getenv("PATH"))
+			cmd.Env = isolatedEnv(t.TempDir(), fixturePATH(bin))
 			go func() {
 				fifo, err := os.OpenFile(filepath.Join(dir, "key"), os.O_WRONLY, 0)
 				if err != nil {
@@ -1049,11 +1046,12 @@ func TestCodexCommandKeepsTheActorKeysBesideItsToolPolicy(t *testing.T) {
 			}()
 			out, err := cmd.Output()
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal(safeExecFailure("codex worker command", err))
 			}
 			argv := agent.Argv(tt.policy)
-			if want := "sk-test-key|sk-judge-key|codex\n" + strings.Join(argv[1:], "\n") + "\n"; string(out) != want {
-				t.Errorf("worker saw\n%s\nwant\n%s", out, want)
+			want := "sk-test-key|sk-judge-key|codex\n" + strings.Join(argv[1:], "\n") + "\n"
+			if msg := safeMismatch("codex worker output", string(out), want); msg != "" {
+				t.Error(msg)
 			}
 			if !slices.Equal(argv[:5], []string{"codex", "--no-daemon", "--dangerously-bypass-approvals-and-sandbox", "--model", "gpt-6.1-sol"}) || !slices.Contains(argv, `model_reasoning_effort="xhigh"`) || !slices.Contains(argv, `service_tier="fast"`) {
 				t.Errorf("the tool policy displaced the requested model, effort, tier, or bypass: %q", argv)
@@ -1128,7 +1126,7 @@ func TestClaudeCommandCarriesItsSettingsThroughTheShell(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("sh", "-c", agent.Command(dir, orca.ShellPolicy{}))
-	cmd.Env = append(withoutCredentials(), "PATH="+bin+":"+os.Getenv("PATH"), "CODEX_HOME="+t.TempDir())
+	cmd.Env = isolatedEnv(t.TempDir(), fixturePATH(bin), "CODEX_HOME="+t.TempDir())
 	go func() {
 		fifo, err := os.OpenFile(filepath.Join(dir, "key"), os.O_WRONLY, 0)
 		if err != nil {
@@ -1139,20 +1137,14 @@ func TestClaudeCommandCarriesItsSettingsThroughTheShell(t *testing.T) {
 	}()
 	out, err := cmd.Output()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(safeExecFailure("claude worker command", err))
 	}
 	argv := agent.Argv(orca.ShellPolicy{})
-	if want := "sk-test-key|sk-judge-key|claude\n" + strings.Join(argv[1:], "\n") + "\n"; string(out) != want {
-		t.Errorf("worker saw\n%s\nwant\n%s", out, want)
+	want := "sk-test-key|sk-judge-key|claude\n" + strings.Join(argv[1:], "\n") + "\n"
+	if msg := safeMismatch("claude worker output", string(out), want); msg != "" {
+		t.Error(msg)
 	}
 	if !strings.Contains(string(out), "\n--settings\n{\"skipDangerousModePermissionPrompt\":true}\n") {
-		t.Errorf("the settings object did not reach the worker as one argument: %s", out)
+		t.Errorf("the settings object did not reach the worker as one argument (output %d bytes)", len(out))
 	}
-}
-
-func withoutCredentials() []string {
-	return slices.DeleteFunc(os.Environ(), func(pair string) bool {
-		name, _, _ := strings.Cut(pair, "=")
-		return slices.Contains(orca.CredentialEnv(), name)
-	})
 }

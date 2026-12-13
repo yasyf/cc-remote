@@ -147,18 +147,18 @@ func TestProbeCommand(t *testing.T) {
 			}
 			cmd := exec.Command("/bin/sh", "-c", orca.ProbeCommand)
 			cmd.Dir = checkout
-			cmd.Env = []string{"HOME=" + home, "PATH=" + relay + string(os.PathListSeparator) + bin, "PWD=" + checkout}
+			cmd.Env = isolatedEnv(home, relay+string(os.PathListSeparator)+bin, "PWD="+checkout)
 			output, err := cmd.CombinedOutput()
 			if err != nil {
-				t.Fatalf("probe shell: %v: %s", err, output)
+				t.Fatal(safeExecFailure("probe shell", err))
 			}
 			got, err := orca.ParseProbe(strings.Split(string(output), "\n"))
 			if tt.wantStatus != 0 {
 				if !errors.Is(err, orca.ProbeExitError{Status: tt.wantStatus}) {
-					t.Fatalf("ParseProbe() error = %v, want exit %d; output: %s", err, tt.wantStatus, output)
+					t.Fatalf("ParseProbe() error = %v, want exit %d (output %d bytes)", err, tt.wantStatus, len(output))
 				}
 				if strings.Contains(string(output), "remote-check remote-fixture") {
-					t.Fatalf("failed probe printed a success marker: %s", output)
+					t.Fatalf("failed probe printed a success marker (output %d bytes)", len(output))
 				}
 			} else {
 				want := orca.Probe{Hostname: "remote-fixture", Branch: "feature", Cwd: checkout}
