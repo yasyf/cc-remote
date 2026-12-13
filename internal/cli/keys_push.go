@@ -122,9 +122,10 @@ func pushKeys(ctx context.Context, provider providers.Provider, dir state.Dir, k
 		defer clear(token)
 		if err != nil {
 			missing[config.KeyGitHubApp] = "github_app " + err.Error()
-		} else if err := pushScript(ctx, provider, machine, orca.GitHubAppScript, token); err != nil {
-			return nil, nil, fmt.Errorf("github app token: %w", err)
 		} else {
+			if err := pushScript(ctx, provider, machine, orca.GitHubAppScript, token); err != nil {
+				return nil, nil, fmt.Errorf("github app token: %w", err)
+			}
 			earliest(at)
 		}
 	}
