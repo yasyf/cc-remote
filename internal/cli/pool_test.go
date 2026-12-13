@@ -1049,6 +1049,7 @@ func TestPoolClaimFreshCancelReleasesSpareAndRetryTakesNext(t *testing.T) {
 	if _, err := pool.fill(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	w.orderIdle("pool-a", "pool-b")
 	if err := w.session.Suspend(t.Context(), "pool-a"); err != nil {
 		t.Fatal(err)
 	}
@@ -1145,6 +1146,7 @@ func TestPoolClaimRepeatedClaimCancelPreservesRetainedAndAdoptedWorkspaces(t *te
 		if _, err := pool.fill(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		w.orderIdle("pool-a", "pool-b")
 		t.Setenv("REMOTE_HOME", w.local.Home("pool-a"))
 		if _, err := claimWorkspace(t.Context(), w.session, "lane-a", "main"); err != nil {
 			t.Fatal(err)
@@ -1291,6 +1293,7 @@ func TestPoolClaimFailedOrInterruptedDestroyLeavesReleasedForNormalCleanup(t *te
 			if _, err := pool.fill(t.Context()); err != nil {
 				t.Fatal(err)
 			}
+			w.orderIdle("pool-a", "pool-b")
 
 			claimCtx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -1383,6 +1386,7 @@ func TestPoolClaimFreshCancelRefusesOwnershipMismatch(t *testing.T) {
 		if _, err := pool.fill(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		w.orderIdle("pool-a", "pool-b")
 
 		claimCtx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -1445,6 +1449,7 @@ func TestPoolClaimFreshCancelRefusesOwnershipMismatch(t *testing.T) {
 		if _, err := pool.fill(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		w.orderIdle("pool-a", "pool-b")
 
 		claimCtx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -1499,6 +1504,7 @@ func TestPoolClaimFreshCancelRefusesOwnershipMismatch(t *testing.T) {
 		if _, err := pool.fill(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		w.orderIdle("pool-a", "pool-b")
 
 		claimCtx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -1551,6 +1557,7 @@ func TestPoolClaimFreshCancelHasNoDuplicateRelease(t *testing.T) {
 		if _, err := pool.fill(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		w.orderIdle("pool-a", "pool-b")
 
 		claimCtx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -1699,6 +1706,7 @@ func TestPoolClaimFreshCancelTransientLookupFailurePreservesCleanupAndRevalidate
 		if _, err := pool.fill(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		w.orderIdle("pool-a", "pool-b")
 		if err := w.session.Suspend(t.Context(), "pool-a"); err != nil {
 			t.Fatal(err)
 		}
@@ -1923,6 +1931,7 @@ func TestPoolClaimFreshCancelTransientLookupFailurePreservesCleanupAndRevalidate
 			if _, err := pool.fill(t.Context()); err != nil {
 				t.Fatal(err)
 			}
+			w.orderIdle("pool-a", "pool-b")
 
 			claimCtx, cancel := context.WithCancel(t.Context())
 			defer cancel()
