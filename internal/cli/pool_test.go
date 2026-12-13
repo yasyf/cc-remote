@@ -149,6 +149,7 @@ func TestPoolClaimIsIdempotentForAnAlreadyHeldWarmSpare(t *testing.T) {
 	if _, err := pool.fill(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	w.orderIdle("pool-a", "pool-b")
 	t.Setenv("REMOTE_HOME", w.local.Home("pool-a"))
 	first, err := claimWorkspace(t.Context(), w.session, "ccu-40000-0", "main")
 	if err != nil {
@@ -226,6 +227,7 @@ func TestPoolClaimGivesADifferentNameItsOwnWorkspace(t *testing.T) {
 		if _, err := openPool(w.session).fill(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		w.orderIdle("pool-a", "pool-b")
 		first, err := claimWorkspace(t.Context(), w.session, "lane-a", "main")
 		if err != nil {
 			t.Fatal(err)
@@ -361,6 +363,7 @@ func TestPoolClaimReplacesABrokenLeftoverUnderTheSameName(t *testing.T) {
 		if _, err := pool.fill(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		w.orderIdle("pool-a", "pool-b")
 		if _, err := claimWorkspace(t.Context(), w.session, "lane-a", "main"); err != nil {
 			t.Fatal(err)
 		}
@@ -394,6 +397,7 @@ func TestPoolClaimReplacesABrokenLeftoverUnderTheSameName(t *testing.T) {
 		if _, err := pool.fill(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		w.orderIdle("pool-a", "pool-b")
 		if _, err := claimWorkspace(t.Context(), w.session, "lane-a", "main"); err != nil {
 			t.Fatal(err)
 		}
@@ -615,6 +619,7 @@ func TestPoolClaimKeepsHealthyWorkspaceOnTransientReuseErrors(t *testing.T) {
 			if _, err := openPool(w.session).fill(t.Context()); err != nil {
 				t.Fatal(err)
 			}
+			w.orderIdle("pool-a", "pool-b")
 			t.Setenv("REMOTE_HOME", w.local.Home("pool-a"))
 			if _, err := claimWorkspace(t.Context(), w.session, "lane-a", "main"); err != nil {
 				t.Fatal(err)
@@ -776,6 +781,7 @@ func TestPoolClaimReplacesWorkspaceOnUnusableReuseErrors(t *testing.T) {
 		if _, err := openPool(w.session).fill(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		w.orderIdle("pool-a", "pool-b")
 		if _, err := claimWorkspace(t.Context(), w.session, "lane-a", "main"); err != nil {
 			t.Fatal(err)
 		}
@@ -843,6 +849,7 @@ func TestPoolClaimReplacesWorkspaceOnUnusableReuseErrors(t *testing.T) {
 		if _, err := openPool(w.session).fill(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		w.orderIdle("pool-a", "pool-b")
 		if _, err := claimWorkspace(t.Context(), w.session, "lane-a", "main"); err != nil {
 			t.Fatal(err)
 		}
@@ -901,6 +908,7 @@ func TestPoolClaimReplacesWorkspaceOnUnusableReuseErrors(t *testing.T) {
 		if _, err := openPool(w.session).fill(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		w.orderIdle("pool-a", "pool-b")
 		if _, err := claimWorkspace(t.Context(), w.session, "lane-a", "main"); err != nil {
 			t.Fatal(err)
 		}

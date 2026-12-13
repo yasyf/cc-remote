@@ -167,6 +167,18 @@ func (w *firstWorker) member(name string) *orcaMember {
 	return member
 }
 
+func (w *firstWorker) orderIdle(names ...string) {
+	w.t.Helper()
+	base := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+	for i, name := range names {
+		member := w.member(name)
+		member.UpdatedAt = base.Add(time.Duration(len(names)-i) * time.Minute)
+		if err := state.Save(w.session.Config.State().Pool(name), member); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+}
+
 func (w *firstWorker) allocation(out []byte) orcaAllocation {
 	w.t.Helper()
 	var allocation orcaAllocation
@@ -371,6 +383,7 @@ func TestSimultaneousWarmClaimsTakeDistinctSpares(t *testing.T) {
 	pool := openPool(w.session)
 	w.spare(pool, "pool-a")
 	w.spare(pool, "pool-b")
+	w.orderIdle("pool-a", "pool-b")
 	observed := &observing{Fake: w.provider, paused: newGate(), on: "pool-a"}
 	calls := len(w.provider.Calls())
 	type claimed struct {
@@ -419,6 +432,101 @@ func TestSimultaneousWarmClaimsTakeDistinctSpares(t *testing.T) {
 	}
 	w.free("pool-a")
 	w.free("pool-b")
+}
+
+func TestWarmClaimSelectsNewestEligibleIdleSpareFirst(t *testing.T) {
+	w := newWarmPool(t)
+	pool := openPool(w.session)
+	base := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+	stamp := func(name string, createdOffset, idleOffset time.Duration, edit func(*orcaMember)) {
+		w.spare(pool, name)
+		member := w.member(name)
+		member.CreatedAt = base.Add(createdOffset)
+		member.UpdatedAt = base.Add(idleOffset)
+		if edit != nil {
+			edit(member)
+		}
+		if err := state.Save(w.session.Config.State().Pool(name), member); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stamp("pool-a-oldest-idle", 2*time.Minute, 2*time.Minute, nil)
+	stamp("pool-b-newer-created", 4*time.Minute, 4*time.Minute, nil)
+	stamp("pool-c-newest-idle", 1*time.Minute, 6*time.Minute, nil)
+	stamp("pool-d-bad-owner", 5*time.Minute, 7*time.Minute, nil)
+	if err := w.provider.Destroy(t.Context(), "pool-d-bad-owner"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.provider.Create(t.Context(), providers.Spec{Name: "pool-d-bad-owner", Labels: map[string]string{workspace.LabelWorkspace: "pool-d-bad-owner"}}); err != nil {
+		t.Fatal(err)
+	}
+	stamp("pool-e-missing", 5*time.Minute, 8*time.Minute, nil)
+	if err := w.provider.Destroy(t.Context(), "pool-e-missing"); err != nil {
+		t.Fatal(err)
+	}
+	stamp("pool-f-claimed", 5*time.Minute, 9*time.Minute, func(m *orcaMember) {
+		m.State = memberClaimed
+		m.Lane = "lane-existing"
+	})
+	stamp("pool-g-other-key", 5*time.Minute, 10*time.Minute, func(m *orcaMember) {
+		m.Key = strings.Repeat("0", 64)
+	})
+
+	members, err := pool.members()
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := make([]string, len(members))
+	for i, m := range members {
+		listed[i] = m.Name
+	}
+	wantListed := []string{
+		"pool-c-newest-idle",
+		"pool-a-oldest-idle",
+		"pool-b-newer-created",
+		"pool-d-bad-owner",
+		"pool-e-missing",
+		"pool-f-claimed",
+		"pool-g-other-key",
+	}
+	if !slices.Equal(listed, wantListed) {
+		t.Fatalf("members() order = %q, want %q unchanged by claim order", listed, wantListed)
+	}
+
+	calls := len(w.provider.Calls())
+	for i, want := range []string{"pool-c-newest-idle", "pool-b-newer-created", "pool-a-oldest-idle"} {
+		lane := fmt.Sprintf("lane-%d", i+1)
+		claimed, release, err := pool.claim(t.Context(), lane, "main")
+		if err != nil || claimed == nil || claimed.Name != want || claimed.Lane != lane || claimed.State != memberClaimed {
+			t.Fatalf("claim %d (%s) = %+v, %v; want %s claimed", i+1, lane, claimed, err, want)
+		}
+		release()
+	}
+	if none, release, err := pool.claim(t.Context(), "lane-4", "main"); err != nil || none != nil || release != nil {
+		t.Fatalf("claim after all eligible spares taken = %+v, %v; want nil", none, err)
+	}
+	if got := w.member("pool-d-bad-owner"); got.State != memberRefused || !strings.Contains(got.Reason, "does not carry the ownership labels") {
+		t.Errorf("pool-d-bad-owner = %+v, want refused for ownership", got)
+	}
+	if _, err := w.provider.Get(t.Context(), "pool-d-bad-owner"); err != nil {
+		t.Errorf("pool-d-bad-owner lookup = %v, want foreign machine preserved", err)
+	}
+	if got := w.member("pool-e-missing"); got.State != memberRefused || !strings.Contains(got.Reason, "is gone") {
+		t.Errorf("pool-e-missing = %+v, want refused for missing machine", got)
+	}
+	if got := w.member("pool-f-claimed"); got.State != memberClaimed || got.Lane != "lane-existing" {
+		t.Errorf("pool-f-claimed = %+v, want still claimed by lane-existing", got)
+	}
+	if got := w.member("pool-g-other-key"); got.State != memberReady || got.Lane != "" {
+		t.Errorf("pool-g-other-key = %+v, want left ready under its own key", got)
+	}
+	if after := w.provider.Calls()[calls:]; len(after) != 0 {
+		t.Errorf("claims made unexpected provider calls: %q", after)
+	}
+	for _, name := range wantListed {
+		w.free(name)
+	}
 }
 
 func TestCompetingRequestsAreRefusedBeforeTheClaimedSpareIsTouched(t *testing.T) {
@@ -480,6 +588,7 @@ func TestAFailedClaimIsDestroyedAndTheLaneTakesTheNextSpare(t *testing.T) {
 	if fill, err := pool.fill(t.Context()); err != nil || !slices.Equal(fill.Created, []string{"pool-a", "pool-b"}) {
 		t.Fatalf("fill = %+v, %v", fill, err)
 	}
+	w.orderIdle("pool-a", "pool-b")
 	handle := w.provider.Handle
 	w.provider.Handle = func(id string, cmd []string, stdin []byte) providers.Result {
 		if id == "pool-a" && strings.Contains(cmd[len(cmd)-1], "fetch --quiet --prune --depth 1 origin") {
@@ -539,6 +648,7 @@ func TestAClaimWhoseKernelLoggedABlockDeviceErrorIsDestroyedAndTheLaneTakesTheNe
 	if fill, err := openPool(w.session).fill(t.Context()); err != nil || !slices.Equal(fill.Created, []string{"pool-a", "pool-b"}) {
 		t.Fatalf("fill = %+v, %v", fill, err)
 	}
+	w.orderIdle("pool-a", "pool-b")
 	handle := w.provider.Handle
 	w.provider.Handle = func(id string, cmd []string, stdin []byte) providers.Result {
 		if id == "pool-a" && cmd[len(cmd)-1] == blockDeviceErrors {
@@ -574,6 +684,7 @@ func TestAFailedClaimWhereAnAgentRunsStaysRunning(t *testing.T) {
 	if fill, err := openPool(w.session).fill(t.Context()); err != nil || !slices.Equal(fill.Created, []string{"pool-a", "pool-b"}) {
 		t.Fatalf("fill = %+v, %v", fill, err)
 	}
+	w.orderIdle("pool-a", "pool-b")
 	handle := w.provider.Handle
 	w.provider.Handle = func(id string, cmd []string, stdin []byte) providers.Result {
 		if id == "pool-a" && cmd[len(cmd)-1] == agentProcesses {
@@ -702,6 +813,7 @@ func TestASpareThatDoesNotAnswerLosesTheLaneOnlyItsDeadline(t *testing.T) {
 	if fill, err := openPool(w.session).fill(t.Context()); err != nil || !slices.Equal(fill.Created, []string{"pool-a", "pool-b"}) {
 		t.Fatalf("fill = %+v, %v", fill, err)
 	}
+	w.orderIdle("pool-a", "pool-b")
 	t.Setenv("REMOTE_HOME", w.local.Home("pool-b"))
 	session := w.over(&unanswering{Fake: w.provider, on: "pool-a"})
 	session.Token = w.session.Token
@@ -937,6 +1049,7 @@ func TestALaneStopsAfterTwoFailedClaimsAndItsRelaunchPreparesTheNextSpare(t *tes
 	if fill, err := pool.fill(t.Context()); err != nil || !slices.Equal(fill.Created, []string{"pool-a", "pool-b", "pool-c"}) {
 		t.Fatalf("fill = %+v, %v", fill, err)
 	}
+	w.orderIdle("pool-a", "pool-b", "pool-c")
 	handle := w.provider.Handle
 	w.provider.Handle = func(id string, cmd []string, stdin []byte) providers.Result {
 		if strings.Contains(cmd[len(cmd)-1], "fetch --quiet --prune --depth 1 origin") {
@@ -1010,6 +1123,7 @@ func TestAClaimPassesASpareTheProviderCannotAnswerForAndTakesTheNext(t *testing.
 	pool := openPool(w.session)
 	w.spare(pool, "pool-a")
 	w.spare(pool, "pool-b")
+	w.orderIdle("pool-a", "pool-b")
 	session := w.over(&observing{Fake: w.provider, on: "pool-a", err: &sprites.StatusError{Status: 503}})
 	member, release, err := openPool(session).claim(t.Context(), "lane-a", "main")
 	if err != nil || member == nil || member.Name != "pool-b" || member.Lane != "lane-a" {
