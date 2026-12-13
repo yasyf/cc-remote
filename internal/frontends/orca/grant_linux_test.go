@@ -196,7 +196,7 @@ func newGrantHome(t *testing.T) *grantHome {
 	h.config = "model = \"synthetic\"\n[projects.\"/elsewhere\"]\ntrust_level = \"untrusted\"\n[hooks.state.\"unrelated\"]\nenabled = false\n"
 	h.bin = filepath.Join(h.home, ".local", "bin")
 	h.write(t, ".local/bin/codex", []byte(fakeAppServer), 0o755)
-	h.env = []string{"HOME=" + h.home, "PATH=" + os.Getenv("PATH"), "OPENAI_API_KEY=" + leaked, "CODEX_API_KEY=" + leaked, "ANTHROPIC_API_KEY=" + leaked}
+	h.env = isolatedEnv(h.home, fixturePATH(""), "OPENAI_API_KEY="+leaked, "CODEX_API_KEY="+leaked, "ANTHROPIC_API_KEY="+leaked)
 	return h
 }
 
@@ -208,16 +208,16 @@ func (h *grantHome) run(t *testing.T, mode orca.GrantMode, seconds string) (orca
 	cmd.Env = h.env
 	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("the grant helper exited unsuccessfully: %v", err)
+		t.Fatal(safeExecFailure("grant helper", err))
 	}
-	for _, private := range []string{leaked, "CAPT_HOOK_PROVIDER", "codex-hook.sh", "synthetic"} {
+	for i, private := range []string{leaked, "CAPT_HOOK_PROVIDER", "codex-hook.sh", "synthetic"} {
 		if strings.Contains(string(out), private) {
-			t.Errorf("the grant output carries %q: %s", private, out)
+			t.Errorf("the grant output carried disallowed marker %d (output %d bytes)", i, len(out))
 		}
 	}
 	result, perr := orca.ParseHookGrant(out, orca.Pin{ID: probeCaptain, Version: probeVersion}, mode, h.project)
 	if perr != nil && strings.Contains(perr.Error(), leaked) {
-		t.Errorf("the grant diagnostic carries a credential: %v", perr)
+		t.Error("the grant diagnostic carried a credential")
 	}
 	return result, perr
 }
@@ -472,7 +472,7 @@ func trustOrcasOwn(t *testing.T, h *grantHome) {
 	cmd.Stdin = strings.NewReader(`{"id":1,"method":"hooks/list","params":{"cwds":["` + strings.ReplaceAll(h.project, `"`, `\"`) + `"]}}` + "\n")
 	out, err := cmd.Output()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(safeExecFailure("fake codex app-server", err))
 	}
 	var reply struct {
 		Result struct {

@@ -128,19 +128,19 @@ func (h *hookHome) run(t *testing.T) (string, []byte, orca.HookProbe, error) {
 	t.Helper()
 	hooks := h.stage(t)
 	cmd := exec.Command("python3", "-c", orca.HookProbeScript, probeCaptain, probeVersion, string(h.server))
-	cmd.Env = []string{"HOME=" + h.home, "PATH=" + os.Getenv("PATH")}
+	cmd.Env = isolatedEnv(h.home, fixturePATH(""))
 	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("the probe exited unsuccessfully: %v", err)
+		t.Fatal(safeExecFailure("hook probe", err))
 	}
-	for _, private := range []string{leaked, "CAPT_HOOK_PROVIDER", "codex-hook.sh", "synthetic-entry"} {
+	for i, private := range []string{leaked, "CAPT_HOOK_PROVIDER", "codex-hook.sh", "synthetic-entry"} {
 		if strings.Contains(string(out), private) {
-			t.Errorf("the probe output carries %q: %s", private, out)
+			t.Errorf("the probe output carried disallowed marker %d (output %d bytes)", i, len(out))
 		}
 	}
 	probe, perr := orca.ParseHookProbe(out, orca.Pin{ID: probeCaptain, Version: probeVersion}, h.server)
 	if perr != nil && strings.Contains(perr.Error(), leaked) {
-		t.Errorf("the probe diagnostic carries a credential: %v", perr)
+		t.Error("the probe diagnostic carried a credential")
 	}
 	return string(out), hooks, probe, perr
 }
@@ -211,7 +211,7 @@ func TestHookProbeAcceptsOnlyCaptainHookOnAManagedServer(t *testing.T) {
 			out, _, _, err := h.run(t)
 			var refusal orca.HookRefusal
 			if !errors.As(err, &refusal) || refusal != tt.want {
-				t.Fatalf("probe = %s, %v; want %+v", out, err, tt.want)
+				t.Fatalf("probe err = %v (output %d bytes); want %+v", err, len(out), tt.want)
 			}
 		})
 	}
@@ -282,7 +282,7 @@ func TestHookProbeAcceptsTheHooksOrca1247WritesOnEitherServer(t *testing.T) {
 			out, _, _, err := h.run(t)
 			var refusal orca.HookRefusal
 			if !errors.As(err, &refusal) || refusal != tt.want {
-				t.Fatalf("probe = %s, %v; want %+v", out, err, tt.want)
+				t.Fatalf("probe err = %v (output %d bytes); want %+v", err, len(out), tt.want)
 			}
 		})
 	}
@@ -363,7 +363,7 @@ func TestHookProbeRefusesChangedDefinitionsAndInputs(t *testing.T) {
 			out, _, _, err := h.run(t)
 			var refusal orca.HookRefusal
 			if !errors.As(err, &refusal) || refusal != tt.want {
-				t.Fatalf("probe = %s, %v; want %+v", out, err, tt.want)
+				t.Fatalf("probe err = %v (output %d bytes); want %+v", err, len(out), tt.want)
 			}
 		})
 	}

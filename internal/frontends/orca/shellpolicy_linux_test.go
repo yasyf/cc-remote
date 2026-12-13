@@ -69,7 +69,7 @@ func newPolicyHome(t *testing.T) *policyHome {
 	if err := os.WriteFile(filepath.Join(h.bin, "codex"), []byte(fakeConfigServer), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	h.env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
+	h.env = isolatedEnv(home, fixturePATH(""))
 	for _, name := range orca.CredentialEnv() {
 		h.env = append(h.env, name+"="+leaked)
 	}
@@ -89,10 +89,10 @@ func (h *policyHome) run(t *testing.T) (orca.ShellPolicy, error) {
 	cmd.Env = h.env
 	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("the policy reader exited unsuccessfully: %v", err)
+		t.Fatal(safeExecFailure("policy reader", err))
 	}
 	if strings.Contains(string(out), leaked) || strings.Contains(string(out), "github.example") {
-		t.Errorf("the policy reader printed a policy value: %s", out)
+		t.Errorf("the policy reader printed a disallowed policy or credential value (output %d bytes)", len(out))
 	}
 	return orca.ParseShellPolicy(out)
 }
@@ -168,7 +168,7 @@ func TestShellPolicyScriptReadsTheEffectiveRepresentation(t *testing.T) {
 				}
 			}
 			if !slices.Contains(env, "HOME") {
-				t.Errorf("the config server env lost unrelated variables: %q", env)
+				t.Errorf("the config server env lost HOME (%d keys)", len(env))
 			}
 			methods := make([]string, 0, len(messages))
 			for _, message := range messages {
@@ -237,9 +237,11 @@ func TestShellPolicyOverrideIsTheTOMLCodexReads(t *testing.T) {
 			if i < 1 || argv[i-1] != "-c" || slices.ContainsFunc(argv[i+1:], func(arg string) bool { return strings.HasPrefix(arg, "shell_environment_policy.") }) {
 				t.Fatalf("argv carries no single shell policy override: %q", argv)
 			}
-			out, err := exec.Command("python3", "-c", "import json, sys, tomllib; print(json.dumps(tomllib.loads(sys.argv[1])))", argv[i]).Output()
+			cmd := exec.Command("python3", "-c", "import json, sys, tomllib; print(json.dumps(tomllib.loads(sys.argv[1])))", argv[i])
+			cmd.Env = isolatedEnv(t.TempDir(), fixturePATH(""))
+			out, err := cmd.Output()
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal(safeExecFailure("python3 toml parser", err))
 			}
 			var got map[string]any
 			if err := json.Unmarshal(out, &got); err != nil {
