@@ -96,7 +96,10 @@ func claimWorkspace(ctx context.Context, session *workspace.Session, lane, ref s
 	if member != nil {
 		defer release()
 		result, err := session.Reuse(ctx, member.Name, workspace.Source{Ref: ref})
-		if err := errors.Join(err, pool.settle(member, nil, err)); err != nil {
+		if err != nil {
+			return poolClaim{}, errors.Join(err, pool.releaseClaimedMember(ctx, member, lane, err))
+		}
+		if err := pool.settle(member, nil, nil); err != nil {
 			return poolClaim{}, err
 		}
 		claimed.Workspace, claimed.Machine, claimed.Allocation = member.Name, result.Machine, allocationWarm
@@ -188,64 +191,126 @@ func (p *orcaPool) reuseMember(ctx context.Context, name, lane, ref string) (*po
 	return &poolClaim{Workspace: member.Name, Machine: result.Machine, Allocation: allocationWarm, Replenish: p.replenish()}, nil
 }
 
+func (p *orcaPool) releaseClaimedMember(ctx context.Context, member *orcaMember, lane string, cause error) error {
+	reason := "its claim failed before it was ready"
+	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(cause, context.Canceled) {
+		reason = "its claim was canceled before it was ready"
+	}
+	return p.releaseMember(ctx, member.Name, reason, cause, func(m *orcaMember) bool {
+		return p.ownsFreshClaim(m, lane)
+	}, true)
+}
+
 func (p *orcaPool) releaseBrokenMember(ctx context.Context, member *orcaMember, reason string, cause error) error {
+	return p.releaseMember(ctx, member.Name, reason, cause, func(m *orcaMember) bool {
+		return m.Lane == member.Lane && (m.State == memberClaimed || m.State == memberPrepared)
+	}, false)
+}
+
+func (p *orcaPool) ownsFreshClaim(member *orcaMember, lane string) bool {
+	return member != nil &&
+		member.Lane == lane &&
+		member.Provider == p.session.Kind &&
+		member.Profile == p.session.Profile &&
+		member.Key == p.key &&
+		member.State == memberClaimed
+}
+
+func (p *orcaPool) releaseMember(ctx context.Context, name, reason string, cause error, eligible func(*orcaMember) bool, reportDestroy bool) error {
+	switch _, err := os.Lstat(p.dir.Orca(name)); {
+	case err == nil:
+		return nil
+	case !errors.Is(err, fs.ErrNotExist):
+		return err
+	}
+	current, err := p.load(name)
+	if err != nil || current == nil || !eligible(current) {
+		return err
+	}
 	destroyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedStopWithin)
 	defer cancel()
-	record, recErr := p.session.Recorded(member.Name)
+	record, recErr := p.session.Recorded(name)
 	switch {
 	case errors.Is(recErr, workspace.ErrNotRecorded):
-		if err := p.markMember(member.Name, memberReleased, reason, cause); err != nil {
+		marked, err := p.markMemberIf(name, eligible, memberReleased, reason, cause)
+		if err != nil || !marked {
 			return err
 		}
-		if err := p.session.Destroy(destroyCtx, member.Name); err != nil && !errors.Is(err, workspace.ErrNotRecorded) {
-			p.session.Log.Warn("removing a broken warm workspace record failed", "workspace", member.Name, "failure", failureOf(err).describe())
+		if err := p.session.Destroy(destroyCtx, name); err != nil && !errors.Is(err, workspace.ErrNotRecorded) {
+			p.session.Log.Warn("removing a warm workspace record failed", "workspace", name, "failure", failureOf(err).describe())
+			if reportDestroy {
+				return fmt.Errorf("release warm workspace %s: %w", name, err)
+			}
 		}
 		return nil
-	case recErr != nil || record.Name != member.Name:
-		return p.markMember(member.Name, memberStopped, reason, cause)
+	case recErr != nil || record.Name != name:
+		_, err := p.markMemberIf(name, eligible, memberStopped, reason, cause)
+		return err
 	case record.Machine == "":
-		if err := p.markMember(member.Name, memberReleased, reason, cause); err != nil {
+		marked, err := p.markMemberIf(name, eligible, memberReleased, reason, cause)
+		if err != nil || !marked {
 			return err
 		}
-		if err := cleanupUnassigned(destroyCtx, p.session, member.Name, record); err != nil {
-			p.session.Log.Warn("removing an incomplete warm workspace failed", "workspace", member.Name, "failure", failureOf(err).describe())
-			return p.markMember(member.Name, memberStopped, reason, cause)
+		if err := cleanupUnassigned(destroyCtx, p.session, name, record); err != nil {
+			p.session.Log.Warn("removing an incomplete warm workspace failed", "workspace", name, "failure", failureOf(err).describe())
+			_, stopErr := p.markMemberIf(name, func(m *orcaMember) bool {
+				return m.Lane == current.Lane && m.State == memberReleased
+			}, memberStopped, reason, cause)
+			if reportDestroy {
+				return errors.Join(fmt.Errorf("release incomplete warm workspace %s: %w", name, err), stopErr)
+			}
+			return stopErr
 		}
 		return nil
 	default:
-		if !ownedMachine(destroyCtx, p.session.Provider, record, member.Name) {
-			return p.markMember(member.Name, memberStopped, reason, cause)
-		}
-		if err := p.markMember(member.Name, memberReleased, reason, cause); err != nil {
+		if !ownedMachine(destroyCtx, p.session.Provider, record, name, current.Key) {
+			p.session.Log.Warn("leaving a warm workspace untouched because its machine ownership was not confirmed", "workspace", name, "machine", record.Machine)
+			_, err := p.markMemberIf(name, eligible, memberStopped, reason, cause)
 			return err
 		}
-		if err := p.session.Destroy(destroyCtx, member.Name); err != nil && !errors.Is(err, workspace.ErrNotRecorded) {
-			p.session.Log.Warn("destroying an unusable warm workspace failed, so the next fill reaps it", "workspace", member.Name, "failure", failureOf(err).describe())
+		marked, err := p.markMemberIf(name, eligible, memberReleased, reason, cause)
+		if err != nil || !marked {
+			return err
+		}
+		if err := p.session.Destroy(destroyCtx, name); err != nil && !errors.Is(err, workspace.ErrNotRecorded) {
+			p.session.Log.Warn("destroying a warm workspace failed, so the next fill reaps it", "workspace", name, "failure", failureOf(err).describe())
+			if reportDestroy {
+				return fmt.Errorf("release warm workspace %s: %w", name, err)
+			}
 		}
 		return nil
 	}
 }
 
-func (p *orcaPool) markMember(name string, next memberState, reason string, cause error) error {
-	return p.locked(func() error {
+func (p *orcaPool) markMemberIf(name string, allow func(*orcaMember) bool, next memberState, reason string, cause error) (bool, error) {
+	marked := false
+	err := p.locked(func() error {
 		member, err := p.load(name)
-		if err != nil || member == nil {
+		if err != nil || member == nil || !allow(member) {
 			return err
 		}
 		member.State, member.Reason = next, reason
 		if cause != nil {
 			member.Failure = failureOf(cause)
 		}
-		return p.save(member)
+		if err := p.save(member); err != nil {
+			return err
+		}
+		marked = true
+		return nil
 	})
+	return marked, err
 }
 
-func ownedMachine(ctx context.Context, provider providers.Provider, record *workspace.Record, name string) bool {
+func ownedMachine(ctx context.Context, provider providers.Provider, record *workspace.Record, name, poolKey string) bool {
 	machine, err := provider.Get(ctx, record.Machine)
 	if err != nil {
 		return errors.Is(err, providers.ErrNotFound)
 	}
-	return machine.ID == record.Machine && machine.Provider == record.Provider && machine.Labels[workspace.LabelWorkspace] == name
+	if machine.ID != record.Machine || machine.Provider != record.Provider || machine.Labels[workspace.LabelWorkspace] != name {
+		return false
+	}
+	return poolKey == "" || machine.Labels[workspace.LabelPool] == poolKey
 }
 
 func unusableReuse(ctx context.Context, err error) bool {

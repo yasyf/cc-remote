@@ -30,18 +30,34 @@ func (f runnerFunc) Run(ctx context.Context, cmd providers.Command) (providers.R
 type failingReuse struct {
 	*providertest.Fake
 	wakeErr func(id string) error
+	wake    func(ctx context.Context, id string) (error, bool)
+	destroy func(ctx context.Context, id string) (error, bool)
 	execErr func(id string, cmd []string) error
 	execRes func(id string, cmd []string) (providers.Result, bool)
 	exec    func(ctx context.Context, id string, cmd []string, stdin io.Reader) (providers.Result, error, bool)
 }
 
 func (f *failingReuse) Wake(ctx context.Context, id string) error {
+	if f.wake != nil {
+		if err, ok := f.wake(ctx, id); ok {
+			return err
+		}
+	}
 	if f.wakeErr != nil {
 		if err := f.wakeErr(id); err != nil {
 			return err
 		}
 	}
 	return f.Fake.Wake(ctx, id)
+}
+
+func (f *failingReuse) Destroy(ctx context.Context, id string) error {
+	if f.destroy != nil {
+		if err, ok := f.destroy(ctx, id); ok {
+			return err
+		}
+	}
+	return f.Fake.Destroy(ctx, id)
 }
 
 func (f *failingReuse) Exec(ctx context.Context, id string, cmd []string, stdin io.Reader) (providers.Result, error) {
@@ -924,22 +940,28 @@ func TestPoolClaimReplacesWorkspaceOnUnusableReuseErrors(t *testing.T) {
 
 	t.Run("ownedMachine refuses transient Get errors and accepts ErrNotFound", func(t *testing.T) {
 		w := newWarmPool(t)
-		if _, err := w.provider.Create(t.Context(), providers.Spec{Name: "ws-1", Labels: map[string]string{workspace.LabelWorkspace: "ws-1"}}); err != nil {
+		if _, err := w.provider.Create(t.Context(), providers.Spec{Name: "ws-1", Labels: map[string]string{workspace.LabelWorkspace: "ws-1", workspace.LabelPool: "key-1"}}); err != nil {
 			t.Fatal(err)
 		}
 		record := &workspace.Record{Name: "ws-1", Provider: "fake", Profile: "lean", Machine: "ws-1"}
-		if !ownedMachine(t.Context(), w.provider, record, "ws-1") {
+		if !ownedMachine(t.Context(), w.provider, record, "ws-1", "") {
 			t.Errorf("ownedMachine(matching) = false, want true")
 		}
-		if ownedMachine(t.Context(), w.provider, record, "other") {
+		if !ownedMachine(t.Context(), w.provider, record, "ws-1", "key-1") {
+			t.Errorf("ownedMachine(matching pool key) = false, want true")
+		}
+		if ownedMachine(t.Context(), w.provider, record, "ws-1", "key-other") {
+			t.Errorf("ownedMachine(mismatched pool key) = true, want false")
+		}
+		if ownedMachine(t.Context(), w.provider, record, "other", "") {
 			t.Errorf("ownedMachine(mismatched) = true, want false")
 		}
 		transient := &observing{Fake: w.provider, on: "ws-1", err: errors.New("api answered 503")}
-		if ownedMachine(t.Context(), transient, record, "ws-1") {
+		if ownedMachine(t.Context(), transient, record, "ws-1", "") {
 			t.Errorf("ownedMachine(transient 503) = true, want false")
 		}
 		missing := &observing{Fake: w.provider, on: "ws-1", err: providers.ErrNotFound}
-		if !ownedMachine(t.Context(), missing, record, "ws-1") {
+		if !ownedMachine(t.Context(), missing, record, "ws-1", "key-1") {
 			t.Errorf("ownedMachine(ErrNotFound) = false, want true")
 		}
 	})
@@ -979,4 +1001,663 @@ func TestUnusableReuse(t *testing.T) {
 			}
 		})
 	}
+}
+
+func countCall(calls []string, target string) int {
+	n := 0
+	for _, call := range calls {
+		if call == target {
+			n++
+		}
+	}
+	return n
+}
+
+func TestPoolClaimFreshCancelReleasesSpareAndRetryTakesNext(t *testing.T) {
+	w := newWarmPool(t, "pool-other", "pool-a", "pool-b")
+	w.oneExecAtATime()
+	standInFill(t)
+	pool := openPool(w.session)
+	if _, err := pool.fill(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REMOTE_HOME", w.local.Home("pool-other"))
+	if _, err := claimWorkspace(t.Context(), w.session, "lane-other", "main"); err != nil {
+		t.Fatal(err)
+	}
+	*w.session.Config.Orca.Pool.Ready = 2
+	pool = openPool(w.session)
+	if _, err := pool.fill(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.session.Suspend(t.Context(), "pool-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	claimCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var destroySawReleased bool
+	var destroyCtxLive bool
+	var destroyHadDeadline bool
+	flaky := &failingReuse{
+		Fake: w.provider,
+		wake: func(ctx context.Context, id string) (error, bool) {
+			if id != "pool-a" {
+				return nil, false
+			}
+			if err := w.provider.Wake(t.Context(), id); err != nil {
+				t.Errorf("wake %s: %v", id, err)
+			}
+			cancel()
+			return ctx.Err(), true
+		},
+		destroy: func(ctx context.Context, id string) (error, bool) {
+			if id == "pool-a" {
+				destroyCtxLive = ctx.Err() == nil
+				_, destroyHadDeadline = ctx.Deadline()
+				loaded, err := pool.load("pool-a")
+				destroySawReleased = err == nil && loaded != nil && loaded.State == memberReleased && loaded.Lane == "lane-a" && loaded.Failure != nil && loaded.Failure.Class == classCanceled
+			}
+			return nil, false
+		},
+	}
+	session := w.over(flaky)
+	session.Token = w.session.Token
+	session.Stderr = w.session.Stderr
+
+	t.Setenv("REMOTE_HOME", w.local.Home("pool-a"))
+	calls := len(w.provider.Calls())
+	if _, err := claimWorkspace(claimCtx, session, "lane-a", "main"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled claim = %v, want context.Canceled", err)
+	}
+	if !destroyCtxLive || !destroyHadDeadline {
+		t.Errorf("destroy ctx live=%t deadline=%t, want non-canceled ctx with deadline", destroyCtxLive, destroyHadDeadline)
+	}
+	if !destroySawReleased {
+		t.Error("pool-a was not durably marked released on disk before Provider.Destroy")
+	}
+	if got := countCall(w.provider.Calls()[calls:], "destroy pool-a"); got != 1 {
+		t.Errorf("destroy pool-a count = %d, want 1 (calls=%q)", got, w.provider.Calls()[calls:])
+	}
+	if _, err := w.provider.Get(t.Context(), "pool-a"); !errors.Is(err, providers.ErrNotFound) {
+		t.Errorf("pool-a lookup = %v, want destroyed", err)
+	}
+	if old, err := pool.load("pool-a"); err != nil || old != nil {
+		t.Errorf("pool-a record = %+v, %v; want removed", old, err)
+	}
+	if member := w.member("pool-b"); member.State != memberReady || member.Lane != "" {
+		t.Errorf("pool-b = %+v, want ready spare untouched", member)
+	}
+	if member := w.member("pool-other"); member.State != memberPrepared || member.Lane != "lane-other" {
+		t.Errorf("pool-other = %+v, want unrelated owner untouched", member)
+	}
+
+	t.Setenv("REMOTE_HOME", w.local.Home("pool-b"))
+	retry, err := claimWorkspace(t.Context(), w.session, "lane-a", "main")
+	if err != nil {
+		t.Fatalf("retry claim = %v, want warm pool-b", err)
+	}
+	if retry.Workspace != "pool-b" || retry.Machine != "pool-b" || retry.Allocation != allocationWarm {
+		t.Errorf("retry claim = %+v, want warm pool-b", retry)
+	}
+	if member := w.member("pool-b"); member.State != memberPrepared || member.Lane != "lane-a" {
+		t.Errorf("pool-b = %+v, want prepared for lane-a", member)
+	}
+	if member := w.member("pool-other"); member.State != memberPrepared || member.Lane != "lane-other" {
+		t.Errorf("pool-other = %+v, want unrelated owner still untouched", member)
+	}
+	if _, err := w.provider.Get(t.Context(), "pool-other"); err != nil {
+		t.Errorf("pool-other lookup = %v, want alive", err)
+	}
+	w.free("pool-a")
+	w.free("pool-b")
+	w.free("pool-other")
+	w.free("lane-a")
+	w.free("lane-other")
+}
+
+func TestPoolClaimRepeatedClaimCancelPreservesRetainedAndAdoptedWorkspaces(t *testing.T) {
+	t.Run("retained prepared workspace survives canceled repeat claim", func(t *testing.T) {
+		w := newWarmPool(t, "pool-a", "pool-b")
+		w.oneExecAtATime()
+		*w.session.Config.Orca.Pool.Ready = 2
+		standInFill(t)
+		pool := openPool(w.session)
+		if _, err := pool.fill(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("REMOTE_HOME", w.local.Home("pool-a"))
+		if _, err := claimWorkspace(t.Context(), w.session, "lane-a", "main"); err != nil {
+			t.Fatal(err)
+		}
+
+		claimCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		flaky := &failingReuse{
+			Fake: w.provider,
+			wake: func(ctx context.Context, id string) (error, bool) {
+				if id != "pool-a" {
+					return nil, false
+				}
+				cancel()
+				return ctx.Err(), true
+			},
+		}
+		session := w.over(flaky)
+		session.Token = w.session.Token
+		session.Stderr = w.session.Stderr
+
+		calls := len(w.provider.Calls())
+		if _, err := claimWorkspace(claimCtx, session, "lane-a", "main"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled repeat claim = %v, want context.Canceled", err)
+		}
+		for _, call := range w.provider.Calls()[calls:] {
+			if strings.HasPrefix(call, "destroy ") || strings.HasPrefix(call, "create ") {
+				t.Errorf("canceled repeat claim made unexpected provider call %q", call)
+			}
+		}
+		if _, err := w.provider.Get(t.Context(), "pool-a"); err != nil {
+			t.Errorf("pool-a lookup = %v, want retained machine preserved", err)
+		}
+		if member := w.member("pool-a"); member.State != memberPrepared || member.Lane != "lane-a" {
+			t.Errorf("pool-a = %+v, want prepared for lane-a preserved", member)
+		}
+		if member := w.member("pool-b"); member.State != memberReady || member.Lane != "" {
+			t.Errorf("pool-b = %+v, want ready spare untouched", member)
+		}
+
+		again, err := claimWorkspace(t.Context(), w.session, "lane-a", "main")
+		if err != nil {
+			t.Fatalf("repeat claim after cancel = %v, want reuse of pool-a", err)
+		}
+		if again.Workspace != "pool-a" || again.Machine != "pool-a" || again.Allocation != allocationWarm {
+			t.Errorf("repeat claim = %+v, want warm pool-a", again)
+		}
+		w.free("pool-a")
+		w.free("pool-b")
+		w.free("lane-a")
+	})
+
+	t.Run("hard-killed claimed workspace is preserved on cancel and adopted on retry", func(t *testing.T) {
+		w := newWarmPool(t, "pool-a", "pool-b")
+		w.oneExecAtATime()
+		*w.session.Config.Orca.Pool.Ready = 2
+		standInFill(t)
+		pool := openPool(w.session)
+		if _, err := pool.fill(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		hardKilled := w.member("pool-a")
+		hardKilled.State, hardKilled.Lane, hardKilled.Ref = memberClaimed, "lane-a", "main"
+		if err := pool.save(hardKilled); err != nil {
+			t.Fatal(err)
+		}
+
+		claimCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		flaky := &failingReuse{
+			Fake: w.provider,
+			wake: func(ctx context.Context, id string) (error, bool) {
+				if id != "pool-a" {
+					return nil, false
+				}
+				cancel()
+				return ctx.Err(), true
+			},
+		}
+		session := w.over(flaky)
+		session.Token = w.session.Token
+		session.Stderr = w.session.Stderr
+
+		t.Setenv("REMOTE_HOME", w.local.Home("pool-a"))
+		calls := len(w.provider.Calls())
+		if _, err := claimWorkspace(claimCtx, session, "lane-a", "main"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled adoption claim = %v, want context.Canceled", err)
+		}
+		for _, call := range w.provider.Calls()[calls:] {
+			if strings.HasPrefix(call, "destroy ") || strings.HasPrefix(call, "create ") {
+				t.Errorf("canceled adoption claim made unexpected provider call %q", call)
+			}
+		}
+		if member := w.member("pool-a"); member.State != memberClaimed || member.Lane != "lane-a" {
+			t.Errorf("pool-a = %+v, want claimed for lane-a preserved for adoption", member)
+		}
+		if member := w.member("pool-b"); member.State != memberReady || member.Lane != "" {
+			t.Errorf("pool-b = %+v, want ready spare untouched", member)
+		}
+
+		adopted, err := claimWorkspace(t.Context(), w.session, "lane-a", "main")
+		if err != nil {
+			t.Fatalf("adoption claim = %v, want pool-a adopted", err)
+		}
+		if adopted.Workspace != "pool-a" || adopted.Machine != "pool-a" || adopted.Allocation != allocationWarm {
+			t.Errorf("adopted claim = %+v, want warm pool-a", adopted)
+		}
+		if member := w.member("pool-a"); member.State != memberPrepared || member.Lane != "lane-a" || member.Failure != nil {
+			t.Errorf("pool-a = %+v, want prepared for lane-a after adoption", member)
+		}
+		if member := w.member("pool-b"); member.State != memberReady || member.Lane != "" {
+			t.Errorf("pool-b = %+v, want ready spare still untouched", member)
+		}
+		w.free("pool-a")
+		w.free("pool-b")
+		w.free("lane-a")
+	})
+}
+
+func TestPoolClaimFailedOrInterruptedDestroyLeavesReleasedForNormalCleanup(t *testing.T) {
+	cases := []struct {
+		name       string
+		destroyErr error
+	}{
+		{"provider destroy fails transiently", errors.New("boat answered 503")},
+		{"cleanup destroy interrupted by deadline", context.DeadlineExceeded},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newWarmPool(t, "pool-other", "pool-a", "pool-b")
+			w.oneExecAtATime()
+			standInFill(t)
+			pool := openPool(w.session)
+			if _, err := pool.fill(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("REMOTE_HOME", w.local.Home("pool-other"))
+			if _, err := claimWorkspace(t.Context(), w.session, "lane-other", "main"); err != nil {
+				t.Fatal(err)
+			}
+			*w.session.Config.Orca.Pool.Ready = 2
+			pool = openPool(w.session)
+			if _, err := pool.fill(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			claimCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			flaky := &failingReuse{
+				Fake: w.provider,
+				wake: func(ctx context.Context, id string) (error, bool) {
+					if id != "pool-a" {
+						return nil, false
+					}
+					cancel()
+					return ctx.Err(), true
+				},
+				destroy: func(_ context.Context, id string) (error, bool) {
+					if id == "pool-a" {
+						return tt.destroyErr, true
+					}
+					return nil, false
+				},
+			}
+			session := w.over(flaky)
+			session.Token = w.session.Token
+			session.Stderr = w.session.Stderr
+
+			t.Setenv("REMOTE_HOME", w.local.Home("pool-a"))
+			_, err := claimWorkspace(claimCtx, session, "lane-a", "main")
+			if !errors.Is(err, context.Canceled) || !errors.Is(err, tt.destroyErr) {
+				t.Fatalf("claim = %v, want both context.Canceled and %v", err, tt.destroyErr)
+			}
+			if member := w.member("pool-a"); member.State != memberReleased || member.Lane != "lane-a" || member.Failure == nil || member.Failure.Class != classCanceled {
+				t.Errorf("pool-a = %+v, want durable released state for lane-a", member)
+			}
+			if _, err := w.provider.Get(t.Context(), "pool-a"); err != nil {
+				t.Errorf("pool-a lookup = %v, want machine still present after failed destroy", err)
+			}
+
+			t.Setenv("REMOTE_HOME", w.local.Home("pool-b"))
+			retryCalls := len(w.provider.Calls())
+			retry, err := claimWorkspace(t.Context(), w.session, "lane-a", "main")
+			if err != nil {
+				t.Fatalf("retry claim = %v, want pool-b", err)
+			}
+			if retry.Workspace != "pool-b" || retry.Machine != "pool-b" || retry.Allocation != allocationWarm {
+				t.Errorf("retry claim = %+v, want warm pool-b", retry)
+			}
+			if got := countCall(w.provider.Calls()[retryCalls:], "destroy pool-a"); got != 0 {
+				t.Errorf("retry destroyed pool-a %d times, want 0 (normal cleanup owns released spare)", got)
+			}
+
+			reaped, err := pool.reap(t.Context(), newSavedEnvironments(t).client())
+			if err != nil {
+				t.Fatalf("reap = %v", err)
+			}
+			if !slices.Equal(reaped.Destroyed, []string{"pool-a"}) {
+				t.Errorf("reaped.Destroyed = %q, want [pool-a]", reaped.Destroyed)
+			}
+			if _, err := w.provider.Get(t.Context(), "pool-a"); !errors.Is(err, providers.ErrNotFound) {
+				t.Errorf("pool-a lookup after reap = %v, want destroyed", err)
+			}
+			if old, err := pool.load("pool-a"); err != nil || old != nil {
+				t.Errorf("pool-a record after reap = %+v, %v; want removed", old, err)
+			}
+			if _, err := w.provider.Get(t.Context(), "pool-b"); err != nil {
+				t.Errorf("pool-b lookup after reap = %v, want replacement untouched", err)
+			}
+			if member := w.member("pool-b"); member.State != memberPrepared || member.Lane != "lane-a" {
+				t.Errorf("pool-b = %+v, want replacement prepared for lane-a", member)
+			}
+			if _, err := w.provider.Get(t.Context(), "pool-other"); err != nil {
+				t.Errorf("pool-other lookup after reap = %v, want unrelated owner untouched", err)
+			}
+			if member := w.member("pool-other"); member.State != memberPrepared || member.Lane != "lane-other" {
+				t.Errorf("pool-other = %+v, want unrelated owner untouched", member)
+			}
+			w.free("pool-a")
+			w.free("pool-b")
+			w.free("pool-other")
+			w.free("lane-a")
+			w.free("lane-other")
+		})
+	}
+}
+
+func TestPoolClaimFreshCancelRefusesOwnershipMismatch(t *testing.T) {
+	t.Run("provider machine workspace label mismatch", func(t *testing.T) {
+		w := newWarmPool(t, "pool-a", "pool-b")
+		w.oneExecAtATime()
+		*w.session.Config.Orca.Pool.Ready = 2
+		standInFill(t)
+		pool := openPool(w.session)
+		if _, err := pool.fill(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		claimCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		flaky := &failingReuse{
+			Fake: w.provider,
+			wake: func(ctx context.Context, id string) (error, bool) {
+				if id != "pool-a" {
+					return nil, false
+				}
+				if err := w.provider.Destroy(t.Context(), "pool-a"); err != nil {
+					t.Errorf("destroy pool-a: %v", err)
+				}
+				if _, err := w.provider.Create(t.Context(), providers.Spec{
+					Name:   "pool-a",
+					Labels: map[string]string{workspace.LabelWorkspace: "foreign-owner", workspace.LabelPool: pool.key},
+				}); err != nil {
+					t.Errorf("create foreign pool-a: %v", err)
+				}
+				cancel()
+				return ctx.Err(), true
+			},
+		}
+		session := w.over(flaky)
+		session.Token = w.session.Token
+		session.Stderr = w.session.Stderr
+
+		t.Setenv("REMOTE_HOME", w.local.Home("pool-a"))
+		if _, err := claimWorkspace(claimCtx, session, "lane-a", "main"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("claim = %v, want context.Canceled", err)
+		}
+		if machine, err := w.provider.Get(t.Context(), "pool-a"); err != nil || machine.Labels[workspace.LabelWorkspace] != "foreign-owner" {
+			t.Errorf("foreign machine pool-a = %+v, %v; want preserved untouched", machine, err)
+		}
+		if member := w.member("pool-a"); member.State != memberStopped || member.Lane != "lane-a" {
+			t.Errorf("pool-a = %+v, want stopped (not released) on ownership mismatch", member)
+		}
+		reaped, err := pool.reap(t.Context(), newSavedEnvironments(t).client())
+		if err != nil || len(reaped.Destroyed) != 0 {
+			t.Fatalf("reap = %+v, %v; want foreign machine untouched", reaped, err)
+		}
+		if _, err := w.provider.Get(t.Context(), "pool-a"); err != nil {
+			t.Errorf("foreign machine after reap = %v, want preserved", err)
+		}
+		t.Setenv("REMOTE_HOME", w.local.Home("pool-b"))
+		retry, err := claimWorkspace(t.Context(), w.session, "lane-a", "main")
+		if err != nil || retry.Workspace != "pool-b" {
+			t.Fatalf("retry = %+v, %v; want pool-b", retry, err)
+		}
+		w.free("pool-a")
+		w.free("pool-b")
+		w.free("lane-a")
+	})
+
+	t.Run("provider machine pool label mismatch", func(t *testing.T) {
+		w := newWarmPool(t, "pool-a", "pool-b")
+		w.oneExecAtATime()
+		*w.session.Config.Orca.Pool.Ready = 2
+		standInFill(t)
+		pool := openPool(w.session)
+		if _, err := pool.fill(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		claimCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		flaky := &failingReuse{
+			Fake: w.provider,
+			wake: func(ctx context.Context, id string) (error, bool) {
+				if id != "pool-a" {
+					return nil, false
+				}
+				if err := w.provider.Destroy(t.Context(), "pool-a"); err != nil {
+					t.Errorf("destroy pool-a: %v", err)
+				}
+				if _, err := w.provider.Create(t.Context(), providers.Spec{
+					Name:   "pool-a",
+					Labels: map[string]string{workspace.LabelWorkspace: "pool-a", workspace.LabelPool: strings.Repeat("9", 64)},
+				}); err != nil {
+					t.Errorf("create other-pool pool-a: %v", err)
+				}
+				cancel()
+				return ctx.Err(), true
+			},
+		}
+		session := w.over(flaky)
+		session.Token = w.session.Token
+		session.Stderr = w.session.Stderr
+
+		t.Setenv("REMOTE_HOME", w.local.Home("pool-a"))
+		if _, err := claimWorkspace(claimCtx, session, "lane-a", "main"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("claim = %v, want context.Canceled", err)
+		}
+		if machine, err := w.provider.Get(t.Context(), "pool-a"); err != nil || machine.Labels[workspace.LabelPool] != strings.Repeat("9", 64) {
+			t.Errorf("other-pool machine = %+v, %v; want preserved untouched", machine, err)
+		}
+		if member := w.member("pool-a"); member.State != memberStopped {
+			t.Errorf("pool-a = %+v, want stopped (not released) on pool label mismatch", member)
+		}
+		reaped, err := pool.reap(t.Context(), newSavedEnvironments(t).client())
+		if err != nil || len(reaped.Destroyed) != 0 {
+			t.Fatalf("reap = %+v, %v; want other-pool machine untouched", reaped, err)
+		}
+		w.free("pool-a")
+		w.free("pool-b")
+		w.free("lane-a")
+	})
+
+	t.Run("pool record reassigned to another lane", func(t *testing.T) {
+		w := newWarmPool(t, "pool-a", "pool-b")
+		w.oneExecAtATime()
+		*w.session.Config.Orca.Pool.Ready = 2
+		standInFill(t)
+		pool := openPool(w.session)
+		if _, err := pool.fill(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		claimCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		flaky := &failingReuse{
+			Fake: w.provider,
+			wake: func(ctx context.Context, id string) (error, bool) {
+				if id != "pool-a" {
+					return nil, false
+				}
+				reassigned := w.member("pool-a")
+				reassigned.Lane, reassigned.State = "lane-other", memberPrepared
+				if err := pool.save(reassigned); err != nil {
+					t.Errorf("save reassigned pool-a: %v", err)
+				}
+				cancel()
+				return ctx.Err(), true
+			},
+		}
+		session := w.over(flaky)
+		session.Token = w.session.Token
+		session.Stderr = w.session.Stderr
+
+		calls := len(w.provider.Calls())
+		t.Setenv("REMOTE_HOME", w.local.Home("pool-a"))
+		if _, err := claimWorkspace(claimCtx, session, "lane-a", "main"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("claim = %v, want context.Canceled", err)
+		}
+		if got := countCall(w.provider.Calls()[calls:], "destroy pool-a"); got != 0 {
+			t.Errorf("destroy pool-a count = %d, want 0", got)
+		}
+		if _, err := w.provider.Get(t.Context(), "pool-a"); err != nil {
+			t.Errorf("pool-a lookup = %v, want reassigned machine preserved", err)
+		}
+		if member := w.member("pool-a"); member.State != memberPrepared || member.Lane != "lane-other" {
+			t.Errorf("pool-a = %+v, want lane-other prepared record untouched", member)
+		}
+		w.free("pool-a")
+		w.free("pool-b")
+		w.free("lane-a")
+	})
+}
+
+func TestPoolClaimFreshCancelHasNoDuplicateRelease(t *testing.T) {
+	t.Run("subsequent reap and releaseLane do not destroy canceled spare again", func(t *testing.T) {
+		w := newWarmPool(t, "pool-a", "pool-b")
+		w.oneExecAtATime()
+		*w.session.Config.Orca.Pool.Ready = 2
+		standInFill(t)
+		pool := openPool(w.session)
+		if _, err := pool.fill(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		claimCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		flaky := &failingReuse{
+			Fake: w.provider,
+			wake: func(ctx context.Context, id string) (error, bool) {
+				if id != "pool-a" {
+					return nil, false
+				}
+				cancel()
+				return ctx.Err(), true
+			},
+		}
+		session := w.over(flaky)
+		session.Token = w.session.Token
+		session.Stderr = w.session.Stderr
+
+		calls := len(w.provider.Calls())
+		t.Setenv("REMOTE_HOME", w.local.Home("pool-a"))
+		if _, err := claimWorkspace(claimCtx, session, "lane-a", "main"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("claim = %v, want context.Canceled", err)
+		}
+		t.Setenv("REMOTE_HOME", w.local.Home("pool-b"))
+		if _, err := claimWorkspace(t.Context(), w.session, "lane-a", "main"); err != nil {
+			t.Fatalf("retry = %v", err)
+		}
+		envs := newSavedEnvironments(t)
+		reaped, err := pool.reap(t.Context(), envs.client())
+		if err != nil || len(reaped.Destroyed) != 0 {
+			t.Fatalf("reap = %+v, %v; want nothing destroyed", reaped, err)
+		}
+		released, err := releaseLane(t.Context(), w.session, envs.client(), "lane-a")
+		if err != nil {
+			t.Fatalf("releaseLane = %v", err)
+		}
+		if !slices.Equal(released.Workspaces, []string{"pool-b"}) {
+			t.Errorf("released.Workspaces = %q, want [pool-b]", released.Workspaces)
+		}
+		if got := countCall(w.provider.Calls()[calls:], "destroy pool-a"); got != 1 {
+			t.Errorf("destroy pool-a count = %d, want 1 (calls=%q)", got, w.provider.Calls()[calls:])
+		}
+		if got := countCall(w.provider.Calls()[calls:], "destroy pool-b"); got != 1 {
+			t.Errorf("destroy pool-b count = %d, want 1", got)
+		}
+		w.free("pool-a")
+		w.free("pool-b")
+		w.free("lane-a")
+	})
+
+	t.Run("already released member is not double released by fresh cancel cleanup", func(t *testing.T) {
+		w := newWarmPool(t, "pool-a")
+		standInFill(t)
+		pool := openPool(w.session)
+		if _, err := pool.fill(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		claimCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		flaky := &failingReuse{
+			Fake: w.provider,
+			wake: func(ctx context.Context, id string) (error, bool) {
+				if id != "pool-a" {
+					return nil, false
+				}
+				if _, err := pool.markReleased("lane-a"); err != nil {
+					t.Errorf("markReleased: %v", err)
+				}
+				cancel()
+				return ctx.Err(), true
+			},
+		}
+		session := w.over(flaky)
+		session.Token = w.session.Token
+		session.Stderr = w.session.Stderr
+
+		calls := len(w.provider.Calls())
+		t.Setenv("REMOTE_HOME", w.local.Home("pool-a"))
+		if _, err := claimWorkspace(claimCtx, session, "lane-a", "main"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("claim = %v, want context.Canceled", err)
+		}
+		if got := countCall(w.provider.Calls()[calls:], "destroy pool-a"); got != 0 {
+			t.Errorf("destroy pool-a count during claim = %d, want 0", got)
+		}
+		if member := w.member("pool-a"); member.State != memberReleased || member.Reason != releasedReason {
+			t.Errorf("pool-a = %+v, want existing released reason %q preserved", member, releasedReason)
+		}
+		reaped, err := pool.reap(t.Context(), newSavedEnvironments(t).client())
+		if err != nil || !slices.Equal(reaped.Destroyed, []string{"pool-a"}) {
+			t.Fatalf("reap = %+v, %v; want pool-a destroyed once", reaped, err)
+		}
+		if got := countCall(w.provider.Calls()[calls:], "destroy pool-a"); got != 1 {
+			t.Errorf("total destroy pool-a count = %d, want 1", got)
+		}
+		w.free("pool-a")
+		w.free("lane-a")
+	})
+
+	t.Run("calling releaseClaimedMember twice destroys at most once", func(t *testing.T) {
+		w := newWarmPool(t, "pool-a")
+		standInFill(t)
+		pool := openPool(w.session)
+		if _, err := pool.fill(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		member, release, err := pool.claim(t.Context(), "lane-a", "main")
+		if err != nil || member == nil {
+			t.Fatalf("claim = %+v, %v", member, err)
+		}
+
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		calls := len(w.provider.Calls())
+		if err := pool.releaseClaimedMember(canceled, member, "lane-a", context.Canceled); err != nil {
+			release()
+			t.Fatalf("first releaseClaimedMember = %v", err)
+		}
+		if err := pool.releaseClaimedMember(canceled, member, "lane-a", context.Canceled); err != nil {
+			release()
+			t.Fatalf("second releaseClaimedMember = %v", err)
+		}
+		release()
+		if got := countCall(w.provider.Calls()[calls:], "destroy pool-a"); got != 1 {
+			t.Errorf("destroy pool-a count = %d, want 1", got)
+		}
+		w.free("pool-a")
+		w.free("lane-a")
+	})
 }
