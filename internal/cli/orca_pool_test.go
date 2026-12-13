@@ -1829,7 +1829,7 @@ func (r *specRecorder) Create(ctx context.Context, spec providers.Spec) (provide
 	return r.Fake.Create(ctx, spec)
 }
 
-func TestBoatPoolFillSuspendsSpares(t *testing.T) {
+func TestBoatPoolFillKeepsSparesRunning(t *testing.T) {
 	dir := t.TempDir()
 	invPath := filepath.Join(dir, "inventory.yaml")
 	if err := os.WriteFile(invPath, []byte("version: 1\n"), 0o600); err != nil {
@@ -1920,7 +1920,10 @@ func TestBoatPoolFillSuspendsSpares(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if machine.State != providers.StateSuspended {
-		t.Errorf("boat spare state = %s, want %s", machine.State, providers.StateSuspended)
+	if machine.State != providers.StateRunning {
+		t.Errorf("boat spare state = %s, want %s", machine.State, providers.StateRunning)
+	}
+	if slices.Contains(fake.Calls(), "suspend "+record.Machine) {
+		t.Errorf("boat fill suspended spare %s: %q", record.Machine, fake.Calls())
 	}
 }

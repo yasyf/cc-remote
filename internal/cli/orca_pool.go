@@ -594,9 +594,6 @@ func (p *orcaPool) build(ctx context.Context, spare *reservation) error {
 	if err == nil {
 		member.Pregrant, err = p.pregrant(ctx, result)
 	}
-	if err == nil && p.session.Kind == boat.Name {
-		err = p.session.Suspend(ctx, member.Name)
-	}
 	if err != nil {
 		member.State, member.Failure = memberFailed, failureOf(err)
 		var refusal orca.GrantRefusal
