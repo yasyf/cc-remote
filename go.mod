@@ -2,7 +2,7 @@ module github.com/yasyf/cc-remote
 
 go 1.26.5
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/aws/aws-sdk-go-v2 v1.48.0
