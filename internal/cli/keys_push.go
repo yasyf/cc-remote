@@ -17,8 +17,9 @@ import (
 )
 
 type pushed struct {
-	Machine string     `json:"machine"`
-	Expires *time.Time `json:"expires,omitempty"`
+	Machine string            `json:"machine"`
+	Expires *time.Time        `json:"expires,omitempty"`
+	Missing map[string]string `json:"missing,omitempty"`
 }
 
 func newKeysCmd() *cobra.Command {
@@ -35,7 +36,10 @@ func newKeysPushCmd() *cobra.Command {
 		Short: "Capture every orca.keys key on this machine and write them to the remote machine's memory for its steps",
 		Long: `push runs each orca.keys command here, as a launch captures it, and writes what the commands
 print to /dev/shm/cc-remote on the machine, never to its disk: the exports every step sources before its
-command, the AWS session and the GitHub App token. It prints JSON naming the machine and, when a key
+command, the AWS session and the GitHub App token. A key whose command fails is left out and named under
+"missing" with why, and the rest are pushed, so one failing command never keeps a machine from starting;
+only the Claude key the machine's agent signs in with refuses the push. A missing AWS session or GitHub
+App token leaves the one an earlier push wrote. It prints JSON naming the machine and, when a key
 expires, the earliest expiry, so the caller pushes again before then; a second push replaces the first.
 --only pushes just the named orca.keys, so a machine that runs one build gets only what the build reads.`,
 		Args: cobra.ExactArgs(1),
@@ -56,11 +60,11 @@ expires, the earliest expiry, so the caller pushes again before then; a second p
 			if err != nil {
 				return err
 			}
-			expires, err := pushKeys(cmd.Context(), provider, cfg.State(), keys, launcher, args[0])
+			expires, missing, err := pushKeys(cmd.Context(), provider, cfg.State(), keys, launcher, args[0])
 			if err != nil {
 				return err
 			}
-			return json.NewEncoder(cmd.OutOrStdout()).Encode(pushed{Machine: args[0], Expires: expires})
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(pushed{Machine: args[0], Expires: expires, Missing: missing})
 		},
 	}
 	flags.bind(cmd)
@@ -83,11 +87,18 @@ func onlyKeys(keys map[string][]string, only []string) (map[string][]string, err
 	return picked, nil
 }
 
-func pushKeys(ctx context.Context, provider providers.Provider, dir state.Dir, keys map[string][]string, launcher author, machine string) (*time.Time, error) {
+func pushKeys(ctx context.Context, provider providers.Provider, dir state.Dir, keys map[string][]string, launcher author, machine string) (*time.Time, map[string]string, error) {
 	agent := orca.Agent{Kind: orca.AgentClaude}
-	captured, err := captureKeys(ctx, dir, keys, agent)
+	missing := map[string]string{}
+	captured, err := captureEach(ctx, dir, keys, agent, func(name string, err error) error {
+		if name == agent.KeyProvider() {
+			return err
+		}
+		missing[name] = err.Error()
+		return nil
+	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer captured.clear()
 	var expires *time.Time
@@ -99,37 +110,51 @@ func pushKeys(ctx context.Context, provider providers.Provider, dir state.Dir, k
 	if len(captured.aws) > 0 {
 		var session struct{ Expiration time.Time }
 		if err := json.Unmarshal(captured.aws, &session); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		earliest(session.Expiration)
 		if err := pushScript(ctx, provider, machine, orca.AWSConfigScript, captured.aws); err != nil {
-			return nil, fmt.Errorf("aws session: %w", err)
+			return nil, nil, fmt.Errorf("aws session: %w", err)
 		}
 	}
 	if command, ok := keys[config.KeyGitHubApp]; ok {
-		token, err := captureKey(ctx, dir, command)
-		if err != nil {
-			return nil, fmt.Errorf("github_app %w", err)
-		}
+		token, at, err := captureAppJSON(ctx, dir, command)
 		defer clear(token)
-		var app struct {
-			ExpiresAt time.Time `json:"expires_at"`
-		}
-		if err := json.Unmarshal(token, &app); err != nil {
-			return nil, fmt.Errorf("github_app command must print the token JSON with its expires_at: %w", err)
-		}
-		earliest(app.ExpiresAt)
-		if err := pushScript(ctx, provider, machine, orca.GitHubAppScript, token); err != nil {
-			return nil, fmt.Errorf("github app token: %w", err)
+		if err != nil {
+			missing[config.KeyGitHubApp] = "github_app " + err.Error()
+		} else if err := pushScript(ctx, provider, machine, orca.GitHubAppScript, token); err != nil {
+			return nil, nil, fmt.Errorf("github app token: %w", err)
+		} else {
+			earliest(at)
 		}
 	}
+	_, aws := keys[config.KeyAWS]
 	env := agent.KeysEnv(orca.Keys{
 		Key: captured.key, Judge: captured.judge, TypeSafe: captured.typesafe, GitHub: captured.github,
 		Name: []byte(launcher.name), Email: []byte(launcher.email), Trunk: captured.trunk, Gemini: captured.gemini,
-		Env: captured.env, GitHubApp: len(captured.githubApp) > 0, AWS: len(captured.aws) > 0,
+		Env: captured.env, GitHubApp: len(captured.githubApp) > 0, AWS: aws,
 	})
 	defer clear(env)
-	return expires, pushScript(ctx, provider, machine, orca.KeysScript, env)
+	if len(missing) == 0 {
+		missing = nil
+	}
+	return expires, missing, pushScript(ctx, provider, machine, orca.KeysScript, env)
+}
+
+// captureAppJSON runs the github_app command and reads the expiry from the token JSON it prints.
+func captureAppJSON(ctx context.Context, dir state.Dir, command []string) ([]byte, time.Time, error) {
+	token, err := captureKey(ctx, dir, command)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	var app struct {
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	if err := json.Unmarshal(token, &app); err != nil {
+		clear(token)
+		return nil, time.Time{}, fmt.Errorf("command must print the token JSON with its expires_at: %w", err)
+	}
+	return token, app.ExpiresAt, nil
 }
 
 func pushScript(ctx context.Context, provider providers.Provider, machine, script string, stdin []byte) error {
