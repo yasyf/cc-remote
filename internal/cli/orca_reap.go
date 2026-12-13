@@ -23,7 +23,10 @@ const (
 	releasedReason = "orca release ended its lane"
 )
 
-var errLaunchHolds = errors.New("a launch holds it")
+var (
+	errLaunchHolds       = errors.New("a launch holds it")
+	errOwnershipMismatch = errors.New("machine ownership mismatch")
+)
 
 type orcaReleased struct {
 	Lane       string   `json:"lane"`
@@ -210,7 +213,7 @@ func (p *orcaPool) reapGone(ctx context.Context, client orca.Client, name, machi
 func (p *orcaPool) reapOne(ctx context.Context, client orca.Client, name string, saved map[string]bool, destroy bool, into *[]string) {
 	err := p.end(ctx, client, name, saved, destroy)
 	switch {
-	case errors.Is(err, errLaunchHolds):
+	case errors.Is(err, errLaunchHolds), errors.Is(err, errOwnershipMismatch):
 	case err != nil:
 		p.session.Log.Warn("the reaper left a workspace whose cleanup failed, and the next fill tries again", "workspace", name, "failure", failureOf(err).describe())
 	default:
@@ -229,6 +232,11 @@ func (p *orcaPool) end(ctx context.Context, client orca.Client, name string, sav
 	defer unlock()
 	ctx, cancel := context.WithTimeout(ctx, failedStopWithin)
 	defer cancel()
+	if destroy {
+		if err := p.confirmOwned(ctx, name); err != nil {
+			return err
+		}
+	}
 	if err := p.unpair(ctx, client, name, saved, destroy); err != nil {
 		return err
 	}
@@ -236,6 +244,52 @@ func (p *orcaPool) end(ctx context.Context, client orca.Client, name string, sav
 		return err
 	}
 	return p.removeTask(name)
+}
+
+func (p *orcaPool) confirmOwned(ctx context.Context, name string) error {
+	member, err := p.load(name)
+	if err != nil {
+		return err
+	}
+	if member != nil && member.State != memberReleased {
+		return errLaunchHolds
+	}
+	record, err := p.session.Recorded(name)
+	if errors.Is(err, workspace.ErrNotRecorded) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if record.Name != name {
+		return fmt.Errorf("workspace record for %s names %s", name, record.Name)
+	}
+	if record.Machine == "" {
+		return nil
+	}
+	poolKey := ""
+	if member != nil {
+		poolKey = member.Key
+	}
+	owned, err := ownedMachine(ctx, p.session.Provider, record, name, poolKey)
+	switch {
+	case err != nil:
+		return fmt.Errorf("confirm ownership of workspace %s before releasing it: %w", name, err)
+	case !owned:
+		reason := fmt.Sprintf("%s machine %s does not carry the ownership of workspace %s", record.Provider, record.Machine, name)
+		mismatch := fmt.Errorf("%w: %s", errOwnershipMismatch, reason)
+		if member != nil {
+			p.session.Log.Warn("leaving a warm workspace untouched because its machine ownership was not confirmed", "workspace", name, "machine", record.Machine)
+			_, stopErr := p.markMemberIf(name, func(m *orcaMember) bool {
+				return m.State == memberReleased
+			}, memberStopped, reason, nil)
+			if stopErr != nil {
+				return errors.Join(mismatch, stopErr)
+			}
+		}
+		return mismatch
+	}
+	return nil
 }
 
 func (p *orcaPool) unpair(ctx context.Context, client orca.Client, name string, saved map[string]bool, live bool) error {
