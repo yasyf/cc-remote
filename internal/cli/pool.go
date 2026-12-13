@@ -263,7 +263,19 @@ func (p *orcaPool) releaseMember(ctx context.Context, name, reason string, cause
 		}
 		return nil
 	default:
-		if !ownedMachine(destroyCtx, p.session.Provider, record, name, current.Key) {
+		owned, err := ownedMachine(destroyCtx, p.session.Provider, record, name, current.Key)
+		switch {
+		case err != nil:
+			p.session.Log.Warn("leaving a warm workspace untouched because its machine ownership lookup failed", "workspace", name, "machine", record.Machine, "failure", failureOf(err).describe())
+			marked, markErr := p.markMemberIf(name, eligible, memberReleased, reason, cause)
+			if markErr != nil {
+				return errors.Join(fmt.Errorf("confirm ownership of warm workspace %s before releasing it: %w", name, err), markErr)
+			}
+			if !marked {
+				return nil
+			}
+			return fmt.Errorf("confirm ownership of warm workspace %s before releasing it: %w", name, err)
+		case !owned:
 			p.session.Log.Warn("leaving a warm workspace untouched because its machine ownership was not confirmed", "workspace", name, "machine", record.Machine)
 			_, err := p.markMemberIf(name, eligible, memberStopped, reason, cause)
 			return err
@@ -302,15 +314,18 @@ func (p *orcaPool) markMemberIf(name string, allow func(*orcaMember) bool, next 
 	return marked, err
 }
 
-func ownedMachine(ctx context.Context, provider providers.Provider, record *workspace.Record, name, poolKey string) bool {
+func ownedMachine(ctx context.Context, provider providers.Provider, record *workspace.Record, name, poolKey string) (bool, error) {
 	machine, err := provider.Get(ctx, record.Machine)
 	if err != nil {
-		return errors.Is(err, providers.ErrNotFound)
+		if errors.Is(err, providers.ErrNotFound) {
+			return true, nil
+		}
+		return false, err
 	}
 	if machine.ID != record.Machine || machine.Provider != record.Provider || machine.Labels[workspace.LabelWorkspace] != name {
-		return false
+		return false, nil
 	}
-	return poolKey == "" || machine.Labels[workspace.LabelPool] == poolKey
+	return poolKey == "" || machine.Labels[workspace.LabelPool] == poolKey, nil
 }
 
 func unusableReuse(ctx context.Context, err error) bool {
