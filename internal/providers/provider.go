@@ -96,17 +96,17 @@ type Traits struct {
 }
 
 type Spec struct {
-	Name       string
-	Profile    string
-	Image      string
-	Size       string
-	Region     string
-	Root       string
-	Home       string
-	Labels     map[string]string
-	Env        map[string]string
-	NoAutoStop bool
-	Allocated  func(ctx context.Context, machine Machine) error
+	Name      string
+	Profile   string
+	Image     string
+	Size      string
+	Region    string
+	Root      string
+	Home      string
+	Labels    map[string]string
+	Env       map[string]string
+	NoTTL     bool
+	Allocated func(ctx context.Context, machine Machine) error
 }
 
 type State string

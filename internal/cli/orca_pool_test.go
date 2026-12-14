@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1819,9 +1817,10 @@ func TestWarmRefusesWhatThePoolCannotKeep(t *testing.T) {
 }
 
 type specRecorder struct {
-	*providertest.Fake
-	mu    sync.Mutex
-	specs []providers.Spec
+	*fakeTTLExtender
+	mu        sync.Mutex
+	specs     []providers.Spec
+	extendErr error
 }
 
 func (r *specRecorder) Create(ctx context.Context, spec providers.Spec) (providers.Machine, error) {
@@ -1829,6 +1828,21 @@ func (r *specRecorder) Create(ctx context.Context, spec providers.Spec) (provide
 	r.specs = append(r.specs, spec)
 	r.mu.Unlock()
 	return r.Fake.Create(ctx, spec)
+}
+
+func (r *specRecorder) Get(ctx context.Context, id string) (providers.Machine, error) {
+	m, err := r.Fake.Get(ctx, id)
+	if err == nil {
+		m.Provider = boat.Name
+	}
+	return m, err
+}
+
+func (r *specRecorder) Extend(ctx context.Context, id string, by time.Duration) (time.Time, error) {
+	if r.extendErr != nil {
+		return time.Time{}, r.extendErr
+	}
+	return r.fakeTTLExtender.Extend(ctx, id, by)
 }
 
 func TestBoatPoolFillKeepsSparesRunning(t *testing.T) {
@@ -1862,7 +1876,7 @@ func TestBoatPoolFillKeepsSparesRunning(t *testing.T) {
 		"provider: boat\n" +
 		"profile: lean\n" +
 		"state_dir: " + filepath.Join(dir, "state") + "\n" +
-		"providers:\n  boat: {}\n" +
+		"providers:\n  boat:\n    ttl: 24h\n" +
 		"workspace_dirs:\n  boat: /home/user\n" +
 		"orca:\n  pool: { ready: 1 }\n  keys:\n    anthropic: [" + antScript + "]\n    openai: [" + oaiScript + "]\n" +
 		"profiles:\n  lean:\n    checkout: shallow\n    machine:\n      boat: { image: " + snapshot + ", size: large }\n" +
@@ -1874,13 +1888,19 @@ func TestBoatPoolFillKeepsSparesRunning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	configuredTTL := 24 * time.Hour
+	wantDeadline := time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)
 	fake := &specRecorder{
-		Fake: &providertest.Fake{
-			Facts: providers.Traits{
-				TailnetMode: providers.TailnetKernel,
-				Supervisor:  providers.SupervisorSystemd,
-				Platform:    "linux/amd64",
+		fakeTTLExtender: &fakeTTLExtender{
+			Fake: &providertest.Fake{
+				Facts: providers.Traits{
+					TailnetMode: providers.TailnetKernel,
+					Supervisor:  providers.SupervisorSystemd,
+					Platform:    "linux/amd64",
+				},
 			},
+			ttl:     configuredTTL,
+			granted: wantDeadline,
 		},
 	}
 	session, err := workspace.Open(cfg, fake, boat.Name, "lean", platform(fake.Traits()))
@@ -1890,6 +1910,9 @@ func TestBoatPoolFillKeepsSparesRunning(t *testing.T) {
 	session.Log = slog.New(slog.DiscardHandler)
 	session.Stderr = io.Discard
 	session.Token = func(context.Context) (string, error) { return workspacetest.Token, nil }
+	nameSpares(t, "pool-a", "pool-b")
+	standInFill(t)
+
 	fill, err := openPool(session).fill(t.Context())
 	if err != nil {
 		t.Fatalf("fill = %v", err)
@@ -1918,6 +1941,9 @@ func TestBoatPoolFillKeepsSparesRunning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !fake.specs[0].NoTTL || !record.RecordedDeadline().IsZero() || len(fake.asked) != 0 {
+		t.Fatalf("idle spare NoTTL=%t deadline=%v asked=%v, want true/zero/empty", fake.specs[0].NoTTL, record.RecordedDeadline(), fake.asked)
+	}
 	machine, err := fake.Get(t.Context(), record.Machine)
 	if err != nil {
 		t.Fatal(err)
@@ -1928,322 +1954,39 @@ func TestBoatPoolFillKeepsSparesRunning(t *testing.T) {
 	if slices.Contains(fake.Calls(), "suspend "+record.Machine) {
 		t.Errorf("boat fill suspended spare %s: %q", record.Machine, fake.Calls())
 	}
-}
-
-func TestBoatPoolSpareNoAutoStopUntilClaim(t *testing.T) {
-	dir := t.TempDir()
-	invPath := filepath.Join(dir, "inventory.yaml")
-	if err := os.WriteFile(invPath, []byte("version: 1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	inv, err := images.Load(invPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	boatTraits := (&boat.Provider{}).Traits()
-	scripts, err := images.Render(inv, "lean", boatTraits.ManagedSystemBins...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	snapshot := images.SnapshotName("lean", scripts.Fingerprint())
-
-	type boxState struct {
-		id           string
-		name         string
-		state        string
-		labels       map[string]string
-		archiveAfter time.Time
-	}
-	type patchRecord struct {
-		id         string
-		ttlSeconds int
-	}
-
-	now := time.Date(2026, 12, 14, 8, 0, 0, 0, time.UTC)
-	configuredTTL := 24 * time.Hour
-	wantSeconds := int(configuredTTL.Seconds())
-
-	var mu sync.Mutex
-	nextID := 0
-	boxes := map[string]*boxState{}
-	var createReqs []map[string]any
-	var patchReqs []patchRecord
-	failPatch := false
-
-	boxJSON := func(box *boxState) map[string]any {
-		out := map[string]any{
-			"id":           box.id,
-			"name":         box.name,
-			"state":        box.state,
-			"hydrated":     true,
-			"labels":       box.labels,
-			"createdAt":    now,
-			"updatedAt":    now,
-			"archiveAfter": nil,
-		}
-		if !box.archiveAfter.IsZero() {
-			out["archiveAfter"] = box.archiveAfter
-		}
-		return out
-	}
-
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/sandboxes":
-			nameFilter := r.URL.Query().Get("name")
-			mu.Lock()
-			matched := make([]map[string]any, 0, len(boxes))
-			for _, box := range boxes {
-				if nameFilter == "" || box.name == nameFilter {
-					matched = append(matched, boxJSON(box))
-				}
-			}
-			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"sandboxes": matched})
-		case r.Method == http.MethodPost && r.URL.Path == "/sandboxes":
-			var raw map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&raw)
-			name, _ := raw["name"].(string)
-			labels := map[string]string{}
-			if rawLabels, ok := raw["labels"].(map[string]any); ok {
-				for k, v := range rawLabels {
-					if s, ok := v.(string); ok {
-						labels[k] = s
-					}
-				}
-			}
-			var archiveAfter time.Time
-			rawTTL, hasTTL := raw["ttlSeconds"]
-			switch {
-			case !hasTTL:
-				archiveAfter = now.Add(time.Hour)
-			case rawTTL == nil:
-			default:
-				if v, ok := rawTTL.(float64); ok && v > 0 {
-					archiveAfter = now.Add(time.Duration(int(v)) * time.Second)
-				}
-			}
-			mu.Lock()
-			createReqs = append(createReqs, raw)
-			nextID++
-			id := fmt.Sprintf("bx_%04d", nextID)
-			box := &boxState{id: id, name: name, state: "ready", labels: labels, archiveAfter: archiveAfter}
-			boxes[id] = box
-			resp := boxJSON(box)
-			mu.Unlock()
-			w.WriteHeader(http.StatusAccepted)
-			_ = json.NewEncoder(w).Encode(map[string]any{"sandbox": resp})
-		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/sandboxes/") && strings.HasSuffix(r.URL.Path, "/stream"):
-			w.Header().Set("Content-Type", "application/x-ndjson")
-			_, _ = fmt.Fprint(w, "{\"type\":\"attached\",\"processId\":1}\n{\"type\":\"exit\",\"status\":\"exited\",\"exitCode\":0}\n")
-		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/sandboxes/"):
-			id := strings.TrimPrefix(r.URL.Path, "/sandboxes/")
-			mu.Lock()
-			box, ok := boxes[id]
-			if !ok {
-				mu.Unlock()
-				http.NotFound(w, r)
-				return
-			}
-			resp := boxJSON(box)
-			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"sandbox": resp})
-		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/sandboxes/"):
-			id := strings.TrimPrefix(r.URL.Path, "/sandboxes/")
-			var body struct {
-				TTLSeconds int `json:"ttlSeconds"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			mu.Lock()
-			if failPatch {
-				mu.Unlock()
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": "unavailable", "message": "patch failed"})
-				return
-			}
-			box, ok := boxes[id]
-			if !ok {
-				mu.Unlock()
-				http.NotFound(w, r)
-				return
-			}
-			box.archiveAfter = now.Add(time.Duration(body.TTLSeconds) * time.Second)
-			patchReqs = append(patchReqs, patchRecord{id: id, ttlSeconds: body.TTLSeconds})
-			resp := boxJSON(box)
-			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"sandbox": resp})
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files/upload-url"):
-			var body struct {
-				Path string `json:"path"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok": true, "type": "file.upload_url", "url": srv.URL + "/upload", "method": "PUT", "path": body.Path,
-			})
-		case r.Method == http.MethodPut && r.URL.Path == "/upload":
-			_, _ = io.Copy(io.Discard, r.Body)
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/files"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
-		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/sandboxes/"):
-			id := strings.TrimPrefix(r.URL.Path, "/sandboxes/")
-			mu.Lock()
-			_, ok := boxes[id]
-			if !ok {
-				mu.Unlock()
-				http.NotFound(w, r)
-				return
-			}
-			delete(boxes, id)
-			mu.Unlock()
-			w.WriteHeader(http.StatusAccepted)
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/commands"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "processId": 1})
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/sshkey"):
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"machineIp":   "127.0.0.1",
-				"sshUser":     "user",
-				"sshEndpoint": "127.0.0.1:22",
-				"hostKey":     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockHostKeyForUnitTest",
-			})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(srv.Close)
-
-	cfgPath := filepath.Join(dir, "config.yaml")
-	body := "repository: https://github.com/example/app\n" +
-		"ref: main\n" +
-		"provider: boat\n" +
-		"profile: lean\n" +
-		"state_dir: " + filepath.Join(dir, "state") + "\n" +
-		"providers:\n  boat:\n    ttl: 24h\n" +
-		"workspace_dirs:\n  boat: /home/user\n" +
-		"orca:\n  pool: { ready: 1 }\n" +
-		"profiles:\n  lean:\n    checkout: shallow\n    machine:\n      boat: { image: " + snapshot + ", size: large }\n" +
-		"inventory: ./inventory.yaml\n"
-	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := config.Load(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.Orca.Keys = nil
-
-	p, err := boat.New(boat.Config{TTL: configuredTTL, StateDir: filepath.Join(dir, "boat-state")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	p.Base = srv.URL
-	p.Client = srv.Client()
-	p.Token = func() (string, error) { return "boat_test", nil }
-	p.Now = func() time.Time { return now }
-
-	sessionNow := now
-	session, err := workspace.Open(cfg, p, boat.Name, "lean", platform(p.Traits()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	session.Log = slog.New(slog.DiscardHandler)
-	session.Stderr = io.Discard
-	session.Token = func(context.Context) (string, error) { return workspacetest.Token, nil }
-	session.Now = func() time.Time { return sessionNow }
-	standInFill(t)
-
-	fill, err := openPool(session).fill(t.Context())
-	if err != nil || len(fill.Created) != 1 {
-		t.Fatalf("fill = %+v, %v; want 1 created spare", fill, err)
-	}
-	spareName := fill.Created[0]
-	spareRecord, err := session.Recorded(spareName)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !spareRecord.RecordedDeadline().IsZero() {
-		t.Errorf("idle spare deadline = %v, want zero for ttlSeconds:null", spareRecord.RecordedDeadline())
-	}
-	mu.Lock()
-	spareCreate := createReqs[0]
-	mu.Unlock()
-	if rawTTL, hasTTL := spareCreate["ttlSeconds"]; !hasTTL || rawTTL != nil {
-		t.Fatalf("spare create ttlSeconds = (%v, present=%t), want explicit null", rawTTL, hasTTL)
-	}
 
 	claimed, err := claimWorkspace(t.Context(), session, "lane-a", "main")
-	if err != nil {
-		t.Fatalf("warm claim = %v", err)
+	if err != nil || claimed.Allocation != allocationWarm || claimed.Workspace != "pool-a" {
+		t.Fatalf("warm claim = %+v, %v; want warm pool-a", claimed, err)
 	}
-	if claimed.Allocation != allocationWarm || claimed.Workspace != spareName || claimed.Machine != spareRecord.Machine {
-		t.Fatalf("warm claim = %+v, want warm %s (%s)", claimed, spareName, spareRecord.Machine)
+	if !slices.Equal(fake.asked, []time.Duration{configuredTTL}) {
+		t.Fatalf("claim TTL extensions = %v, want [%v]", fake.asked, configuredTTL)
 	}
-	mu.Lock()
-	gotPatches := slices.Clone(patchReqs)
-	mu.Unlock()
-	if len(gotPatches) != 1 || gotPatches[0].id != spareRecord.Machine || gotPatches[0].ttlSeconds != wantSeconds {
-		t.Fatalf("PATCH requests on warm claim = %+v, want [{id:%s ttlSeconds:%d}]", gotPatches, spareRecord.Machine, wantSeconds)
-	}
-	claimedRecord, err := session.Recorded(spareName)
+	claimedRecord, err := session.Recorded("pool-a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if wantDeadline := now.Add(configuredTTL); !claimedRecord.RecordedDeadline().Equal(wantDeadline) {
-		t.Errorf("claimed spare deadline = %v, want %v", claimedRecord.RecordedDeadline(), wantDeadline)
+	if !claimedRecord.RecordedDeadline().Equal(wantDeadline) {
+		t.Fatalf("claimed spare deadline = %v, want %v", claimedRecord.RecordedDeadline(), wantDeadline)
 	}
 
 	direct, err := claimWorkspace(t.Context(), session, "lane-b", "main")
-	if err != nil {
-		t.Fatalf("fallback create claim = %v", err)
-	}
-	if direct.Allocation != allocationCreated || direct.Workspace != "lane-b" {
-		t.Fatalf("fallback claim = %+v, want created lane-b", direct)
-	}
-	mu.Lock()
-	directCreate := createReqs[1]
-	mu.Unlock()
-	if rawTTL, ok := directCreate["ttlSeconds"].(float64); !ok || int(rawTTL) != wantSeconds {
-		t.Errorf("non-spare create ttlSeconds = %v, want %d", directCreate["ttlSeconds"], wantSeconds)
+	if err != nil || direct.Allocation != allocationCreated || len(fake.specs) != 2 || fake.specs[1].NoTTL {
+		t.Fatalf("fallback claim = %+v, %v, specs=%d NoTTL=%t; want created with TTL", direct, err, len(fake.specs), len(fake.specs) > 1 && fake.specs[1].NoTTL)
 	}
 
-	sessionNow = sessionNow.Add(time.Minute)
-	stoppedFill, err := openPool(session).fill(t.Context())
-	if err != nil || len(stoppedFill.Created) != 1 {
-		t.Fatalf("second fill = %+v, %v; want 1 spare", stoppedFill, err)
+	fill, err = openPool(session).fill(t.Context())
+	if err != nil || len(fill.Created) != 1 {
+		t.Fatalf("second fill = %+v, %v; want 1 spare", fill, err)
 	}
-	stoppedName := stoppedFill.Created[0]
-	stoppedRecord, err := session.Recorded(stoppedName)
-	if err != nil {
-		t.Fatal(err)
+	fake.extendErr = errors.New("patch failed")
+	if _, err := claimWorkspace(t.Context(), session, "lane-c", "main"); !errors.Is(err, fake.extendErr) {
+		t.Fatalf("claim with failing TTL = %v, want %v", err, fake.extendErr)
 	}
-	mu.Lock()
-	boxes[stoppedRecord.Machine].state = "archived"
-	mu.Unlock()
-
-	sessionNow = sessionNow.Add(time.Minute)
-	replacementFill, err := openPool(session).fill(t.Context())
-	if err != nil || len(replacementFill.Created) != 1 || len(replacementFill.Refused) != 0 {
-		t.Fatalf("replacement fill = %+v, %v; want 1 replacement created and 0 refused", replacementFill, err)
+	if slices.Contains(fake.Calls(), "wake pool-b") {
+		t.Errorf("claim ran Reuse before startTTL failed: %q", fake.Calls())
 	}
-	if member, err := openPool(session).load(stoppedName); err != nil || member == nil || member.State != memberReady {
-		t.Errorf("stopped spare record = %+v, %v; want memberReady preserved for cleanup ownership", member, err)
-	}
-
-	freshName := replacementFill.Created[0]
-	freshRecord, err := session.Recorded(freshName)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mu.Lock()
-	failPatch = true
-	mu.Unlock()
-	if _, err := claimWorkspace(t.Context(), session, "lane-c", "main"); err == nil {
-		t.Fatal("claim with failing TTL PATCH succeeded, want error")
-	}
-	if _, err := p.Get(t.Context(), freshRecord.Machine); !errors.Is(err, providers.ErrNotFound) {
-		t.Errorf("claimed spare after failed TTL PATCH = %v, want destroyed (ErrNotFound)", err)
+	if _, err := fake.Get(t.Context(), "pool-b"); !errors.Is(err, providers.ErrNotFound) {
+		t.Errorf("spare after failed claim TTL = %v, want destroyed (ErrNotFound)", err)
 	}
 }

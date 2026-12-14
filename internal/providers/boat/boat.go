@@ -245,7 +245,7 @@ func (p *Provider) Create(ctx context.Context, spec providers.Spec) (providers.M
 		return providers.Machine{}, fmt.Errorf("boat sandbox %s: %w", spec.Name, providers.ErrExists)
 	}
 	var ttl *int
-	if !spec.NoAutoStop {
+	if !spec.NoTTL {
 		seconds := int(p.Config.TTL.Seconds())
 		ttl = &seconds
 	}

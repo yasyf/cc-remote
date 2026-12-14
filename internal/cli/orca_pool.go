@@ -212,7 +212,7 @@ func (l *orcaLaunch) allocate(ctx context.Context, out io.Writer, session *works
 		if member == nil {
 			break
 		}
-		allocation.Workspace, allocation.Allocation = member.Name, allocationWarm
+		allocation.Workspace, allocation.Allocation, allocation.Task = member.Name, allocationWarm, nil
 		if err = pool.startTTL(ctx, member.Name); err == nil {
 			allocation.Task, err = l.prime(ctx, session, runner, runtime, member.Name, openSpare, member.Pregrant, finish)
 		}
@@ -509,47 +509,42 @@ func (p *orcaPool) locked(run func() error) error {
 }
 
 func (p *orcaPool) refusal(ctx context.Context, member *orcaMember) (string, error) {
-	reason, _, err := p.inspect(ctx, member)
-	return reason, err
-}
-
-func (p *orcaPool) inspect(ctx context.Context, member *orcaMember) (string, providers.Machine, error) {
 	if member.Pregrant != nil && !p.session.Config.Trusted() {
-		return "it holds a Codex trust pregrant that orca.trust no longer authorizes", providers.Machine{}, nil
+		return "it holds a Codex trust pregrant that orca.trust no longer authorizes", nil
 	}
 	switch _, err := os.Lstat(p.dir.Orca(member.Name)); {
 	case err == nil:
-		return "an Orca task is already recorded for it, so it is not unused", providers.Machine{}, nil
+		return "an Orca task is already recorded for it, so it is not unused", nil
 	case !errors.Is(err, fs.ErrNotExist):
-		return "", providers.Machine{}, err
+		return "", err
 	}
 	record, err := p.session.Recorded(member.Name)
 	if err != nil {
-		return "its workspace record is missing, unreadable, or another provider's or profile's", providers.Machine{}, nil
+		return "its workspace record is missing, unreadable, or another provider's or profile's", nil
 	}
 	if record.Name != member.Name {
-		return fmt.Sprintf("its workspace record names %s, not %s", record.Name, member.Name), providers.Machine{}, nil
+		return fmt.Sprintf("its workspace record names %s, not %s", record.Name, member.Name), nil
 	}
 	if record.Unverified || record.Machine == "" {
-		return "its create never confirmed a machine", providers.Machine{}, nil
+		return "its create never confirmed a machine", nil
 	}
 	machine, err := p.session.Provider.Get(ctx, record.Machine)
 	switch {
 	case errors.Is(err, providers.ErrNotFound):
-		return fmt.Sprintf("%s machine %s is gone", record.Provider, record.Machine), providers.Machine{}, nil
+		return fmt.Sprintf("%s machine %s is gone", record.Provider, record.Machine), nil
 	case err != nil:
-		return "", providers.Machine{}, &unobserved{name: member.Name, err: err}
+		return "", &unobserved{name: member.Name, err: err}
 	case machine.ID != record.Machine || machine.Provider != record.Provider || machine.Labels[workspace.LabelWorkspace] != member.Name || machine.Labels[workspace.LabelPool] != p.key:
-		return fmt.Sprintf("%s machine %s does not carry the ownership labels of warm workspace %s", record.Provider, record.Machine, member.Name), providers.Machine{}, nil
+		return fmt.Sprintf("%s machine %s does not carry the ownership labels of warm workspace %s", record.Provider, record.Machine, member.Name), nil
 	}
-	return "", machine, nil
+	return "", nil
 }
 
 func (p *orcaPool) startTTL(ctx context.Context, name string) error {
-	if _, ok := p.session.Provider.(providers.Extender); !ok {
-		return nil
-	}
-	sized, ok := p.session.Provider.(interface{ TTL() time.Duration })
+	sized, ok := p.session.Provider.(interface {
+		providers.Extender
+		TTL() time.Duration
+	})
 	if !ok || sized.TTL() <= 0 {
 		return nil
 	}
@@ -742,19 +737,17 @@ func (p *orcaPool) census(ctx context.Context, fill *orcaFill) (map[string]bool,
 			continue
 		}
 		unlock()
-		reason, machine, err := p.inspect(ctx, member)
+		reason, err := p.refusal(ctx, member)
 		switch {
 		case err != nil:
 			return nil, err
-		case reason != "":
+		case reason == "":
+			eligible[member.Name] = true
+		default:
 			if err := p.refuse(member.Name, reason); err != nil {
 				return nil, err
 			}
 			fill.Refused = append(fill.Refused, member.Name)
-		case p.session.Kind == boat.Name && machine.State != providers.StateRunning:
-			eligible[member.Name] = false
-		default:
-			eligible[member.Name] = true
 		}
 	}
 	return eligible, nil
