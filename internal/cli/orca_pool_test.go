@@ -1817,9 +1817,10 @@ func TestWarmRefusesWhatThePoolCannotKeep(t *testing.T) {
 }
 
 type specRecorder struct {
-	*providertest.Fake
-	mu    sync.Mutex
-	specs []providers.Spec
+	*fakeTTLExtender
+	mu        sync.Mutex
+	specs     []providers.Spec
+	extendErr error
 }
 
 func (r *specRecorder) Create(ctx context.Context, spec providers.Spec) (providers.Machine, error) {
@@ -1827,6 +1828,21 @@ func (r *specRecorder) Create(ctx context.Context, spec providers.Spec) (provide
 	r.specs = append(r.specs, spec)
 	r.mu.Unlock()
 	return r.Fake.Create(ctx, spec)
+}
+
+func (r *specRecorder) Get(ctx context.Context, id string) (providers.Machine, error) {
+	m, err := r.Fake.Get(ctx, id)
+	if err == nil {
+		m.Provider = boat.Name
+	}
+	return m, err
+}
+
+func (r *specRecorder) Extend(ctx context.Context, id string, by time.Duration) (time.Time, error) {
+	if r.extendErr != nil {
+		return time.Time{}, r.extendErr
+	}
+	return r.fakeTTLExtender.Extend(ctx, id, by)
 }
 
 func TestBoatPoolFillKeepsSparesRunning(t *testing.T) {
@@ -1860,7 +1876,7 @@ func TestBoatPoolFillKeepsSparesRunning(t *testing.T) {
 		"provider: boat\n" +
 		"profile: lean\n" +
 		"state_dir: " + filepath.Join(dir, "state") + "\n" +
-		"providers:\n  boat: {}\n" +
+		"providers:\n  boat:\n    ttl: 24h\n" +
 		"workspace_dirs:\n  boat: /home/user\n" +
 		"orca:\n  pool: { ready: 1 }\n  keys:\n    anthropic: [" + antScript + "]\n    openai: [" + oaiScript + "]\n" +
 		"profiles:\n  lean:\n    checkout: shallow\n    machine:\n      boat: { image: " + snapshot + ", size: large }\n" +
@@ -1872,13 +1888,19 @@ func TestBoatPoolFillKeepsSparesRunning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	configuredTTL := 24 * time.Hour
+	wantDeadline := time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)
 	fake := &specRecorder{
-		Fake: &providertest.Fake{
-			Facts: providers.Traits{
-				TailnetMode: providers.TailnetKernel,
-				Supervisor:  providers.SupervisorSystemd,
-				Platform:    "linux/amd64",
+		fakeTTLExtender: &fakeTTLExtender{
+			Fake: &providertest.Fake{
+				Facts: providers.Traits{
+					TailnetMode: providers.TailnetKernel,
+					Supervisor:  providers.SupervisorSystemd,
+					Platform:    "linux/amd64",
+				},
 			},
+			ttl:     configuredTTL,
+			granted: wantDeadline,
 		},
 	}
 	session, err := workspace.Open(cfg, fake, boat.Name, "lean", platform(fake.Traits()))
@@ -1888,6 +1910,9 @@ func TestBoatPoolFillKeepsSparesRunning(t *testing.T) {
 	session.Log = slog.New(slog.DiscardHandler)
 	session.Stderr = io.Discard
 	session.Token = func(context.Context) (string, error) { return workspacetest.Token, nil }
+	nameSpares(t, "pool-a", "pool-b")
+	standInFill(t)
+
 	fill, err := openPool(session).fill(t.Context())
 	if err != nil {
 		t.Fatalf("fill = %v", err)
@@ -1916,6 +1941,9 @@ func TestBoatPoolFillKeepsSparesRunning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !fake.specs[0].NoTTL || !record.RecordedDeadline().IsZero() || len(fake.asked) != 0 {
+		t.Fatalf("idle spare NoTTL=%t deadline=%v asked=%v, want true/zero/empty", fake.specs[0].NoTTL, record.RecordedDeadline(), fake.asked)
+	}
 	machine, err := fake.Get(t.Context(), record.Machine)
 	if err != nil {
 		t.Fatal(err)
@@ -1925,5 +1953,40 @@ func TestBoatPoolFillKeepsSparesRunning(t *testing.T) {
 	}
 	if slices.Contains(fake.Calls(), "suspend "+record.Machine) {
 		t.Errorf("boat fill suspended spare %s: %q", record.Machine, fake.Calls())
+	}
+
+	claimed, err := claimWorkspace(t.Context(), session, "lane-a", "main")
+	if err != nil || claimed.Allocation != allocationWarm || claimed.Workspace != "pool-a" {
+		t.Fatalf("warm claim = %+v, %v; want warm pool-a", claimed, err)
+	}
+	if !slices.Equal(fake.asked, []time.Duration{configuredTTL}) {
+		t.Fatalf("claim TTL extensions = %v, want [%v]", fake.asked, configuredTTL)
+	}
+	claimedRecord, err := session.Recorded("pool-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !claimedRecord.RecordedDeadline().Equal(wantDeadline) {
+		t.Fatalf("claimed spare deadline = %v, want %v", claimedRecord.RecordedDeadline(), wantDeadline)
+	}
+
+	direct, err := claimWorkspace(t.Context(), session, "lane-b", "main")
+	if err != nil || direct.Allocation != allocationCreated || len(fake.specs) != 2 || fake.specs[1].NoTTL {
+		t.Fatalf("fallback claim = %+v, %v, specs=%d NoTTL=%t; want created with TTL", direct, err, len(fake.specs), len(fake.specs) > 1 && fake.specs[1].NoTTL)
+	}
+
+	fill, err = openPool(session).fill(t.Context())
+	if err != nil || len(fill.Created) != 1 {
+		t.Fatalf("second fill = %+v, %v; want 1 spare", fill, err)
+	}
+	fake.extendErr = errors.New("patch failed")
+	if _, err := claimWorkspace(t.Context(), session, "lane-c", "main"); !errors.Is(err, fake.extendErr) {
+		t.Fatalf("claim with failing TTL = %v, want %v", err, fake.extendErr)
+	}
+	if slices.Contains(fake.Calls(), "wake pool-b") {
+		t.Errorf("claim ran Reuse before startTTL failed: %q", fake.Calls())
+	}
+	if _, err := fake.Get(t.Context(), "pool-b"); !errors.Is(err, providers.ErrNotFound) {
+		t.Errorf("spare after failed claim TTL = %v, want destroyed (ErrNotFound)", err)
 	}
 }

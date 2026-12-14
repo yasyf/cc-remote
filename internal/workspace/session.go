@@ -252,7 +252,7 @@ func (s *Session) ProjectRoot() string {
 func (s *Session) spec(name string, labels, env map[string]string, allocated func(context.Context, providers.Machine) error) providers.Spec {
 	machine := s.profile.Machine[s.Kind]
 	labels[LabelProfile] = s.Profile
-	return providers.Spec{Name: name, Profile: s.Profile, Image: machine.Image, Size: machine.Size, Region: machine.Region, Root: s.Config.Roots[s.Kind], Home: s.home, Labels: labels, Env: env, Allocated: allocated}
+	return providers.Spec{Name: name, Profile: s.Profile, Image: machine.Image, Size: machine.Size, Region: machine.Region, Root: s.Config.Roots[s.Kind], Home: s.home, Labels: labels, Env: env, NoTTL: labels[LabelPool] != "", Allocated: allocated}
 }
 
 func (s *Session) boatAgentEnv(ctx context.Context) (map[string]string, error) {
@@ -1549,7 +1549,8 @@ func (s *Session) Extend(ctx context.Context, name string, by time.Duration) (*R
 	if !ok {
 		return nil, fmt.Errorf("provider %s has no explicit lifetime to extend", s.Kind)
 	}
-	if record.Unverified || (record.Compute == nil && record.Deadline.IsZero()) {
+	sized, hasTTL := s.Provider.(interface{ TTL() time.Duration })
+	if record.Unverified || record.Machine == "" || (record.Compute == nil && record.Deadline.IsZero() && (!hasTTL || sized.TTL() <= 0)) {
 		return nil, fmt.Errorf("%s has no provisioned instance with a recorded deadline to extend", name)
 	}
 	deadline, err := extender.Extend(ctx, record.Machine, by)

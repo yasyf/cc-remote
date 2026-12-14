@@ -212,8 +212,10 @@ func (l *orcaLaunch) allocate(ctx context.Context, out io.Writer, session *works
 		if member == nil {
 			break
 		}
-		allocation.Workspace, allocation.Allocation = member.Name, allocationWarm
-		allocation.Task, err = l.prime(ctx, session, runner, runtime, member.Name, openSpare, member.Pregrant, finish)
+		allocation.Workspace, allocation.Allocation, allocation.Task = member.Name, allocationWarm, nil
+		if err = pool.startTTL(ctx, member.Name); err == nil {
+			allocation.Task, err = l.prime(ctx, session, runner, runtime, member.Name, openSpare, member.Pregrant, finish)
+		}
 		err = errors.Join(err, pool.settle(member, allocation.Task, err))
 		if err == nil || allocation.Task != nil && allocation.Task.Terminal != "" {
 			release()
@@ -536,6 +538,18 @@ func (p *orcaPool) refusal(ctx context.Context, member *orcaMember) (string, err
 		return fmt.Sprintf("%s machine %s does not carry the ownership labels of warm workspace %s", record.Provider, record.Machine, member.Name), nil
 	}
 	return "", nil
+}
+
+func (p *orcaPool) startTTL(ctx context.Context, name string) error {
+	sized, ok := p.session.Provider.(interface {
+		providers.Extender
+		TTL() time.Duration
+	})
+	if !ok || sized.TTL() <= 0 {
+		return nil
+	}
+	_, err := p.session.Extend(ctx, name, sized.TTL())
+	return err
 }
 
 func (p *orcaPool) settle(member *orcaMember, task *orcaTask, err error) error {

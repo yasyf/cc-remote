@@ -105,6 +105,7 @@ type Spec struct {
 	Home      string
 	Labels    map[string]string
 	Env       map[string]string
+	NoTTL     bool
 	Allocated func(ctx context.Context, machine Machine) error
 }
 

@@ -95,12 +95,16 @@ func claimWorkspace(ctx context.Context, session *workspace.Session, lane, ref s
 	claimed := poolClaim{Replenish: pool.replenish()}
 	if member != nil {
 		defer release()
-		result, err := session.Reuse(ctx, member.Name, workspace.Source{Ref: ref})
+		var result *workspace.Result
+		err := pool.startTTL(ctx, member.Name)
+		if err == nil {
+			result, err = session.Reuse(ctx, member.Name, workspace.Source{Ref: ref})
+		}
+		if err == nil {
+			err = pool.settle(member, nil, nil)
+		}
 		if err != nil {
 			return poolClaim{}, errors.Join(err, pool.releaseClaimedMember(ctx, member, lane, err))
-		}
-		if err := pool.settle(member, nil, nil); err != nil {
-			return poolClaim{}, err
 		}
 		claimed.Workspace, claimed.Machine, claimed.Allocation = member.Name, result.Machine, allocationWarm
 		return claimed, nil
@@ -176,7 +180,11 @@ func (p *orcaPool) reuseMember(ctx context.Context, name, lane, ref string) (*po
 	if reason != "" {
 		return nil, p.releaseBrokenMember(ctx, member, reason, nil)
 	}
-	result, err := p.session.Reuse(ctx, member.Name, workspace.Source{Ref: ref})
+	var result *workspace.Result
+	err = p.startTTL(ctx, member.Name)
+	if err == nil {
+		result, err = p.session.Reuse(ctx, member.Name, workspace.Source{Ref: ref})
+	}
 	if err != nil {
 		if !unusableReuse(ctx, err) {
 			return nil, err

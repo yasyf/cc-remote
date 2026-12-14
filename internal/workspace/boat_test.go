@@ -455,6 +455,15 @@ func TestBoatCreateAndSpareSendAgentKeysToBoatFake(t *testing.T) {
 	if _, hasEnv := got[3]["env"]; hasEnv {
 		t.Error("CreateFresh sent env, want none")
 	}
+	if ttl, ok := got[0]["ttlSeconds"].(float64); !ok || int(ttl) != 3600 {
+		t.Errorf("workspace create ttlSeconds = %v, want 3600", got[0]["ttlSeconds"])
+	}
+	if rawTTL, hasTTL := got[1]["ttlSeconds"]; !hasTTL || rawTTL != nil {
+		t.Errorf("pool spare create ttlSeconds = (%v, present=%t), want explicit null", rawTTL, hasTTL)
+	}
+	if ttl, ok := got[3]["ttlSeconds"].(float64); !ok || int(ttl) != 3600 {
+		t.Errorf("CreateFresh ttlSeconds = %v, want 3600", got[3]["ttlSeconds"])
+	}
 
 	for _, secret := range []string{antSecret, oaiSecret} {
 		if strings.Contains(logBuf.String(), secret) {
