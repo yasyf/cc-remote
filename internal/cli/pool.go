@@ -95,12 +95,15 @@ func claimWorkspace(ctx context.Context, session *workspace.Session, lane, ref s
 	claimed := poolClaim{Replenish: pool.replenish()}
 	if member != nil {
 		defer release()
+		if err := pool.startTTL(ctx, member.Name); err != nil {
+			return poolClaim{}, errors.Join(err, pool.releaseClaimedMember(ctx, member, lane, err))
+		}
 		result, err := session.Reuse(ctx, member.Name, workspace.Source{Ref: ref})
 		if err != nil {
 			return poolClaim{}, errors.Join(err, pool.releaseClaimedMember(ctx, member, lane, err))
 		}
 		if err := pool.settle(member, nil, nil); err != nil {
-			return poolClaim{}, err
+			return poolClaim{}, errors.Join(err, pool.releaseClaimedMember(ctx, member, lane, err))
 		}
 		claimed.Workspace, claimed.Machine, claimed.Allocation = member.Name, result.Machine, allocationWarm
 		return claimed, nil
@@ -175,6 +178,13 @@ func (p *orcaPool) reuseMember(ctx context.Context, name, lane, ref string) (*po
 	}
 	if reason != "" {
 		return nil, p.releaseBrokenMember(ctx, member, reason, nil)
+	}
+	if err := p.startTTL(ctx, member.Name); err != nil {
+		if !unusableReuse(ctx, err) {
+			return nil, err
+		}
+		p.session.Log.Warn("an existing warm workspace held by the lane is unusable, so it is destroyed and replaced", "lane", lane, "workspace", member.Name, "failure", failureOf(err).describe())
+		return nil, p.releaseBrokenMember(ctx, member, "its reuse check failed", err)
 	}
 	result, err := p.session.Reuse(ctx, member.Name, workspace.Source{Ref: ref})
 	if err != nil {

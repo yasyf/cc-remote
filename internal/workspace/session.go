@@ -249,10 +249,10 @@ func (s *Session) ProjectRoot() string {
 	return s.Config.ProjectRoot(s.Kind)
 }
 
-func (s *Session) spec(name string, labels, env map[string]string, allocated func(context.Context, providers.Machine) error) providers.Spec {
+func (s *Session) spec(name string, labels, env map[string]string, noAutoStop bool, allocated func(context.Context, providers.Machine) error) providers.Spec {
 	machine := s.profile.Machine[s.Kind]
 	labels[LabelProfile] = s.Profile
-	return providers.Spec{Name: name, Profile: s.Profile, Image: machine.Image, Size: machine.Size, Region: machine.Region, Root: s.Config.Roots[s.Kind], Home: s.home, Labels: labels, Env: env, Allocated: allocated}
+	return providers.Spec{Name: name, Profile: s.Profile, Image: machine.Image, Size: machine.Size, Region: machine.Region, Root: s.Config.Roots[s.Kind], Home: s.home, Labels: labels, Env: env, NoAutoStop: noAutoStop, Allocated: allocated}
 }
 
 func (s *Session) boatAgentEnv(ctx context.Context) (map[string]string, error) {
@@ -408,11 +408,11 @@ func (s *Session) forget(name string) error {
 }
 
 func (s *Session) Create(ctx context.Context, name string, source Source) (*Result, error) {
-	return s.create(ctx, name, source, map[string]string{LabelWorkspace: name}, s.AfterTools)
+	return s.create(ctx, name, source, map[string]string{LabelWorkspace: name}, false, s.AfterTools)
 }
 
 func (s *Session) CreateSpare(ctx context.Context, name string, source Source) (*Result, error) {
-	return s.create(ctx, name, source, map[string]string{LabelWorkspace: name, LabelPool: s.PoolKey()}, nil)
+	return s.create(ctx, name, source, map[string]string{LabelWorkspace: name, LabelPool: s.PoolKey()}, true, nil)
 }
 
 func (s *Session) PoolKey() string {
@@ -442,7 +442,7 @@ func (s *Session) Poolable() error {
 	return nil
 }
 
-func (s *Session) create(ctx context.Context, name string, source Source, labels map[string]string, afterTools func(context.Context, string)) (result *Result, err error) {
+func (s *Session) create(ctx context.Context, name string, source Source, labels map[string]string, noAutoStop bool, afterTools func(context.Context, string)) (result *Result, err error) {
 	ctx = s.begin(ctx)
 	defer func() { s.summarize(ctx, name, err) }()
 	if err := state.ValidateName(name); err != nil {
@@ -488,7 +488,7 @@ func (s *Session) create(ctx context.Context, name string, source Source, labels
 	var machine providers.Machine
 	created := s.timed(ctx, laneMain, "machine.create", name, func(ctx context.Context) error {
 		var err error
-		machine, err = s.Provider.Create(ctx, s.spec(name, labels, env, s.allocated(record)))
+		machine, err = s.Provider.Create(ctx, s.spec(name, labels, env, noAutoStop, s.allocated(record)))
 		return err
 	})
 	if machine.ID != "" {
@@ -1549,7 +1549,8 @@ func (s *Session) Extend(ctx context.Context, name string, by time.Duration) (*R
 	if !ok {
 		return nil, fmt.Errorf("provider %s has no explicit lifetime to extend", s.Kind)
 	}
-	if record.Unverified || (record.Compute == nil && record.Deadline.IsZero()) {
+	sized, hasTTL := s.Provider.(interface{ TTL() time.Duration })
+	if record.Unverified || record.Machine == "" || (record.Compute == nil && record.Deadline.IsZero() && (!hasTTL || sized.TTL() <= 0)) {
 		return nil, fmt.Errorf("%s has no provisioned instance with a recorded deadline to extend", name)
 	}
 	deadline, err := extender.Extend(ctx, record.Machine, by)

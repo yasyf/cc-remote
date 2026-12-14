@@ -268,7 +268,10 @@ func (f *fakeServer) sandboxJSON(box *fakeSandbox) map[string]any {
 		"labels":       box.labels,
 		"createdAt":    box.createdAt,
 		"updatedAt":    box.createdAt,
-		"archiveAfter": box.archiveAfter,
+		"archiveAfter": nil,
+	}
+	if !box.archiveAfter.IsZero() {
+		out["archiveAfter"] = box.archiveAfter
 	}
 	if box.errMsg != "" {
 		out["error"] = box.errMsg
@@ -402,9 +405,22 @@ func (f *fakeServer) handleCreateSandbox(w http.ResponseWriter, r *http.Request)
 	id := fmt.Sprintf("bx_%04d", f.nextID)
 	name, _ := body["name"].(string)
 	boxType, _ := body["type"].(string)
-	ttl := int(boat.DefaultTTL.Seconds())
-	if rawTTL, ok := body["ttlSeconds"].(float64); ok && rawTTL > 0 {
-		ttl = int(rawTTL)
+	var ttl *int
+	rawTTL, hasTTL := body["ttlSeconds"]
+	switch {
+	case !hasTTL:
+		defaultTTL := 3600
+		ttl = &defaultTTL
+	case rawTTL == nil:
+	default:
+		if v, ok := rawTTL.(float64); ok && v > 0 {
+			seconds := int(v)
+			ttl = &seconds
+		}
+	}
+	var archiveAfter time.Time
+	if ttl != nil {
+		archiveAfter = f.now.Add(time.Duration(*ttl) * time.Second)
 	}
 	labels := map[string]string{}
 	if rawLabels, ok := body["labels"].(map[string]any); ok {
@@ -421,7 +437,7 @@ func (f *fakeServer) handleCreateSandbox(w http.ResponseWriter, r *http.Request)
 		boxType:      boxType,
 		labels:       labels,
 		createdAt:    f.now,
-		archiveAfter: f.now.Add(time.Duration(ttl) * time.Second),
+		archiveAfter: archiveAfter,
 		hostSigner:   signer,
 		hostKey:      hostKey,
 		authorized:   map[string]bool{},

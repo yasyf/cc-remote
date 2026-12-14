@@ -133,7 +133,7 @@ type sandboxesResponse struct {
 
 type createSandboxRequest struct {
 	Type       string            `json:"type,omitempty"`
-	TTLSeconds int               `json:"ttlSeconds,omitempty"`
+	TTLSeconds *int              `json:"ttlSeconds"`
 	Labels     map[string]string `json:"labels,omitempty"`
 	Name       string            `json:"name,omitempty"`
 	From       string            `json:"from,omitempty"`
@@ -244,10 +244,15 @@ func (p *Provider) Create(ctx context.Context, spec providers.Spec) (providers.M
 	if len(existing.Sandboxes) > 0 {
 		return providers.Machine{}, fmt.Errorf("boat sandbox %s: %w", spec.Name, providers.ErrExists)
 	}
+	var ttl *int
+	if !spec.NoAutoStop {
+		seconds := int(p.Config.TTL.Seconds())
+		ttl = &seconds
+	}
 	monitoring := false
 	req := createSandboxRequest{
 		Type:       spec.Size,
-		TTLSeconds: int(p.Config.TTL.Seconds()),
+		TTLSeconds: ttl,
 		Labels:     spec.Labels,
 		Name:       spec.Name,
 		From:       spec.Image,
@@ -266,10 +271,11 @@ func (p *Provider) CreateFresh(ctx context.Context, name, size string, labels ma
 	if !slices.Contains(validSizes, size) {
 		return providers.Machine{}, fmt.Errorf("boat size %q must be one of %s", size, strings.Join(validSizes, ", "))
 	}
+	seconds := int(p.Config.TTL.Seconds())
 	monitoring := false
 	req := createSandboxRequest{
 		Type:       size,
-		TTLSeconds: int(p.Config.TTL.Seconds()),
+		TTLSeconds: &seconds,
 		Labels:     labels,
 		Name:       name,
 		FailFast:   true,
