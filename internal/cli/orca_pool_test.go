@@ -2133,6 +2133,7 @@ func TestBoatPoolSpareNoAutoStopUntilClaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg.Orca.Keys = nil
 
 	p, err := boat.New(boat.Config{TTL: configuredTTL, StateDir: filepath.Join(dir, "boat-state")})
 	if err != nil {
