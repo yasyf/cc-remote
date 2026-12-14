@@ -1987,7 +1987,8 @@ func TestBoatPoolSpareNoAutoStopUntilClaim(t *testing.T) {
 		return out
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/sandboxes":
@@ -2073,6 +2074,19 @@ func TestBoatPoolSpareNoAutoStopUntilClaim(t *testing.T) {
 			resp := boxJSON(box)
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"sandbox": resp})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files/upload-url"):
+			var body struct {
+				Path string `json:"path"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true, "type": "file.upload_url", "url": srv.URL + "/upload", "method": "PUT", "path": body.Path,
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/upload":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/files"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/sandboxes/"):
 			id := strings.TrimPrefix(r.URL.Path, "/sandboxes/")
 			mu.Lock()
