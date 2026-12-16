@@ -92,7 +92,6 @@ func claimWorkspace(ctx context.Context, session *workspace.Session, lane, ref s
 	if err != nil {
 		return poolClaim{}, err
 	}
-	claimed := poolClaim{Replenish: pool.replenish()}
 	if member != nil {
 		defer release()
 		var result *workspace.Result
@@ -106,15 +105,13 @@ func claimWorkspace(ctx context.Context, session *workspace.Session, lane, ref s
 		if err != nil {
 			return poolClaim{}, errors.Join(err, pool.releaseClaimedMember(ctx, member, lane, err))
 		}
-		claimed.Workspace, claimed.Machine, claimed.Allocation = member.Name, result.Machine, allocationWarm
-		return claimed, nil
+		return poolClaim{Workspace: member.Name, Machine: result.Machine, Allocation: allocationWarm, Replenish: pool.replenish()}, nil
 	}
 	result, err := session.Create(ctx, lane, workspace.Source{Ref: ref})
 	if err != nil {
 		return poolClaim{}, err
 	}
-	claimed.Workspace, claimed.Machine, claimed.Allocation = result.Name, result.Machine, allocationCreated
-	return claimed, nil
+	return poolClaim{Workspace: result.Name, Machine: result.Machine, Allocation: allocationCreated, Replenish: pool.replenish()}, nil
 }
 
 func (p *orcaPool) reuseHeld(ctx context.Context, lane, ref string) (*poolClaim, error) {

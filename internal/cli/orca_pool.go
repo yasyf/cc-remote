@@ -80,6 +80,8 @@ const (
 	classDeadline failureClass = "deadline"
 	classCanceled failureClass = "canceled"
 	classOther    failureClass = "other"
+
+	reasonStartWindowExhausted = "start_window_exhausted"
 )
 
 type orcaFailure struct {
@@ -87,6 +89,9 @@ type orcaFailure struct {
 	Class      failureClass `json:"class"`
 	Exit       *int         `json:"exit"`
 	HTTPStatus *int         `json:"httpStatus"`
+	Reason     string       `json:"reason,omitempty"`
+	Window     string       `json:"window,omitempty"`
+	FreesAt    *time.Time   `json:"freesAt,omitempty"`
 	Bytes      int          `json:"bytes"`
 	SHA256     string       `json:"sha256"`
 }
@@ -208,10 +213,10 @@ func (l *orcaLaunch) allocate(ctx context.Context, out io.Writer, session *works
 		if err != nil {
 			return withEarlier(failed, err)
 		}
-		allocation.Replenish = pool.replenish()
 		if member == nil {
 			break
 		}
+		allocation.Replenish = pool.replenish()
 		allocation.Workspace, allocation.Allocation, allocation.Task = member.Name, allocationWarm, nil
 		if err = pool.startTTL(ctx, member.Name); err == nil {
 			allocation.Task, err = l.prime(ctx, session, runner, runtime, member.Name, openSpare, member.Pregrant, finish)
@@ -241,6 +246,7 @@ func (l *orcaLaunch) allocate(ctx context.Context, out io.Writer, session *works
 	if task == nil {
 		return withEarlier(failed, err)
 	}
+	allocation.Replenish = pool.replenish()
 	allocation.Task, allocation.Head, allocation.HookDrift = task, task.BaseCommit, task.drift
 	return errors.Join(withEarlier(failed, err), emit(out, allocation))
 }
@@ -838,7 +844,17 @@ func (f *orcaFailure) describe() string {
 	if f.Step != "" {
 		step = " at " + f.Step
 	}
-	return fmt.Sprintf("exit %s and HTTP status %s%s; its %d-byte error, class %s, has SHA-256 %s", exit, status, step, f.Bytes, f.Class, f.SHA256)
+	detail := ""
+	if f.Reason != "" {
+		detail += ", reason " + f.Reason
+	}
+	if f.Window != "" {
+		detail += ", window " + f.Window
+	}
+	if f.FreesAt != nil {
+		detail += ", freesAt " + f.FreesAt.UTC().Format(time.RFC3339)
+	}
+	return fmt.Sprintf("exit %s and HTTP status %s%s; its %d-byte error, class %s%s, has SHA-256 %s", exit, status, step, f.Bytes, f.Class, detail, f.SHA256)
 }
 
 func withheld(err error) error {
@@ -879,6 +895,19 @@ func failureOf(err error) *orcaFailure {
 	var answered *sprites.StatusError
 	if errors.As(err, &answered) {
 		failure.HTTPStatus = &answered.Status
+	}
+	var boatAnswered *boat.StatusError
+	if errors.As(err, &boatAnswered) {
+		status := boatAnswered.Status
+		failure.HTTPStatus = &status
+		if boatAnswered.StartWindowExhausted() {
+			failure.Reason = reasonStartWindowExhausted
+			failure.Window = boatAnswered.StartWindow()
+			if !boatAnswered.FreesAt.IsZero() {
+				freesAt := boatAnswered.FreesAt.UTC()
+				failure.FreesAt = &freesAt
+			}
+		}
 	}
 	var command *providers.CommandError
 	var exited interface{ ExitCode() int }

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1988,5 +1990,139 @@ func TestBoatPoolFillKeepsSparesRunning(t *testing.T) {
 	}
 	if _, err := fake.Get(t.Context(), "pool-b"); !errors.Is(err, providers.ErrNotFound) {
 		t.Errorf("spare after failed claim TTL = %v, want destroyed (ErrNotFound)", err)
+	}
+}
+
+func TestBoatStartWindowExhaustionPropagatesThroughPoolClaimAndFill(t *testing.T) {
+	dir := t.TempDir()
+	invPath := filepath.Join(dir, "inventory.yaml")
+	if err := os.WriteFile(invPath, []byte("version: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inv, err := images.Load(invPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boatTraits := (&boat.Provider{}).Traits()
+	scripts, err := images.Render(inv, "lean", boatTraits.ManagedSystemBins...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := images.SnapshotName("lean", scripts.Fingerprint())
+	cfgPath := filepath.Join(dir, "config.yaml")
+	body := "repository: https://github.com/example/app\n" +
+		"ref: main\n" +
+		"provider: boat\n" +
+		"profile: lean\n" +
+		"state_dir: " + filepath.Join(dir, "state") + "\n" +
+		"providers:\n  boat:\n    ttl: 8h\n" +
+		"workspace_dirs:\n  boat: /home/user\n" +
+		"orca:\n  pool: { ready: 1 }\n" +
+		"profiles:\n  lean:\n    checkout: shallow\n    machine:\n      boat: { image: " + snapshot + ", size: large }\n" +
+		"inventory: ./inventory.yaml\n"
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Orca.Keys = nil
+
+	now := time.Date(2026, 12, 16, 23, 0, 0, 0, time.UTC)
+	wantFreesAt := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
+	var creates, sleeps atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/sandboxes":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "sandboxes": []any{}, "pageInfo": map[string]any{"hasMore": false, "nextCursor": ""}})
+		case r.Method == http.MethodPost && r.URL.Path == "/sandboxes":
+			creates.Add(1)
+			w.Header().Set("Retry-After", "3600")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":                false,
+				"code":              "rate_limited",
+				"message":           "raw secret-sentinel billing text",
+				"window":            "day",
+				"limit":             924,
+				"cause":             "plan",
+				"nextStartAt":       wantFreesAt.Format(time.RFC3339),
+				"retryAfterSeconds": 3600,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	provider, err := boat.New(boat.Config{TTL: boat.DefaultTTL, StateDir: filepath.Join(dir, "boat-state")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.Base = srv.URL
+	provider.Client = srv.Client()
+	provider.Token = func() (string, error) { return "boat_test", nil }
+	provider.Now = func() time.Time { return now }
+	provider.After = func(time.Duration) <-chan time.Time {
+		sleeps.Add(1)
+		ch := make(chan time.Time, 1)
+		ch <- now
+		return ch
+	}
+
+	session, err := workspace.Open(cfg, provider, boat.Name, "lean", platform(provider.Traits()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.Log = slog.New(slog.DiscardHandler)
+	session.Stderr = io.Discard
+	session.Token = func(context.Context) (string, error) { return workspacetest.Token, nil }
+	nameSpares(t, "pool-a")
+	fills := standInFill(t)
+
+	_, err = claimWorkspace(t.Context(), session, "lane-a", "main")
+	if err == nil {
+		t.Fatal("claimWorkspace succeeded, want start-window exhaustion error")
+	}
+	var status *boat.StatusError
+	if !errors.As(err, &status) || !status.StartWindowExhausted() || status.Window != "day" || status.Limit != 924 || !status.FreesAt.Equal(wantFreesAt) {
+		t.Fatalf("claimWorkspace error = %v (%+v), want day start window exhausted with freesAt %s", err, status, wantFreesAt)
+	}
+	if sleeps.Load() != 0 || creates.Load() != 1 || fills.Load() != 0 {
+		t.Errorf("claimWorkspace sleeps=%d creates=%d fills=%d, want 0/1/0", sleeps.Load(), creates.Load(), fills.Load())
+	}
+	if !strings.Contains(err.Error(), "start_window_exhausted") || !strings.Contains(err.Error(), wantFreesAt.Format(time.RFC3339)) || strings.Contains(err.Error(), "secret-sentinel") {
+		t.Errorf("claimWorkspace error text = %q, want safe reason and freesAt without raw message", err.Error())
+	}
+
+	pool := openPool(session)
+	fill, err := pool.fill(t.Context())
+	if err == nil || len(fill.Created) != 0 {
+		t.Fatalf("fill = %+v, %v; want failed fill with no created spares", fill, err)
+	}
+	if sleeps.Load() != 0 || creates.Load() != 2 {
+		t.Errorf("fill sleeps=%d creates=%d, want 0/2", sleeps.Load(), creates.Load())
+	}
+	member, loadErr := pool.load("pool-a")
+	if loadErr != nil || member == nil || member.State != memberFailed || member.Failure == nil {
+		t.Fatalf("pool-a = %+v, %v; want failed member with failure metadata", member, loadErr)
+	}
+	if member.Failure.Step != "machine.create" || member.Failure.Class != classHTTP || member.Failure.HTTPStatus == nil || *member.Failure.HTTPStatus != http.StatusTooManyRequests || member.Failure.Reason != reasonStartWindowExhausted || member.Failure.Window != "day" || member.Failure.FreesAt == nil || !member.Failure.FreesAt.Equal(wantFreesAt) {
+		t.Errorf("pool-a failure = %+v, want 429 start_window_exhausted day freesAt %s", member.Failure, wantFreesAt)
+	}
+	rawFailure, marshalErr := json.Marshal(member.Failure)
+	if marshalErr != nil || strings.Contains(string(rawFailure), "secret-sentinel") {
+		t.Errorf("marshaled failure = %s, %v; leaked raw message", rawFailure, marshalErr)
+	}
+	shown := withheld(err).Error()
+	for _, want := range []string{"HTTP status 429", "class http", "reason start_window_exhausted", "window day", "freesAt " + wantFreesAt.Format(time.RFC3339)} {
+		if !strings.Contains(shown, want) {
+			t.Errorf("withheld(fill err) = %q, want %q", shown, want)
+		}
+	}
+	if strings.Contains(shown, "secret-sentinel") {
+		t.Errorf("withheld(fill err) leaked raw message: %q", shown)
 	}
 }
