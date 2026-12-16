@@ -2,6 +2,7 @@ package boat
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -73,12 +74,45 @@ type Provider struct {
 }
 
 type StatusError struct {
-	Status  int
-	Code    string
-	Message string
+	Status     int
+	Code       string
+	Message    string
+	Window     string
+	Limit      int
+	Cause      string
+	FreesAt    time.Time
+	retryAfter time.Duration
+}
+
+func (e *StatusError) StartWindow() string {
+	return validStartWindow(e.Window)
+}
+
+func (e *StatusError) StartWindowExhausted() bool {
+	return e.Status == http.StatusTooManyRequests && (e.StartWindow() != "" || !e.FreesAt.IsZero())
 }
 
 func (e *StatusError) Error() string {
+	if e.StartWindowExhausted() {
+		var parts []string
+		if e.Limit > 0 {
+			parts = append(parts, fmt.Sprintf("limit %d", e.Limit))
+		}
+		if cause := validStartCause(e.Cause); cause != "" {
+			parts = append(parts, "cause "+cause)
+		}
+		if !e.FreesAt.IsZero() {
+			parts = append(parts, "freesAt "+e.FreesAt.UTC().Format(time.RFC3339))
+		}
+		subject := "start window exhausted"
+		if window := e.StartWindow(); window != "" {
+			subject = window + " " + subject
+		}
+		if len(parts) > 0 {
+			return fmt.Sprintf("boat api HTTP %d (start_window_exhausted): %s (%s)", e.Status, subject, strings.Join(parts, ", "))
+		}
+		return fmt.Sprintf("boat api HTTP %d (start_window_exhausted): %s", e.Status, subject)
+	}
 	switch {
 	case e.Code != "" && e.Message != "":
 		return fmt.Sprintf("boat api HTTP %d (%s): %s", e.Status, e.Code, e.Message)
@@ -157,9 +191,32 @@ type savedSnapshotResponse struct {
 	Snapshot SavedSnapshot `json:"snapshot"`
 }
 
+type startWindowEnvelope struct {
+	Window  string `json:"window"`
+	Limit   int    `json:"limit"`
+	FreesAt string `json:"freesAt"`
+}
+
+type apiErrorDetails struct {
+	Window            string `json:"window"`
+	Limit             int    `json:"limit"`
+	Cause             string `json:"cause"`
+	NextStartAt       string `json:"nextStartAt"`
+	FreesAt           string `json:"freesAt"`
+	RetryAfterSeconds int    `json:"retryAfterSeconds"`
+}
+
 type apiErrorEnvelope struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code              string               `json:"code"`
+	Message           string               `json:"message"`
+	Window            string               `json:"window"`
+	Limit             int                  `json:"limit"`
+	Cause             string               `json:"cause"`
+	NextStartAt       string               `json:"nextStartAt"`
+	FreesAt           string               `json:"freesAt"`
+	RetryAfterSeconds int                  `json:"retryAfterSeconds"`
+	StartWindowFull   *startWindowEnvelope `json:"startWindowFull"`
+	Error             json.RawMessage      `json:"error"`
 }
 
 func New(cfg Config) (*Provider, error) {
@@ -593,7 +650,7 @@ func (p *Provider) doStream(ctx context.Context, method, path string, headers ma
 			return nil, err
 		}
 	}
-	for attempt := 0; attempt <= maxRateRetries; attempt++ {
+	for attempt := 0; ; attempt++ {
 		var body io.Reader
 		if encoded != nil {
 			body = bytes.NewReader(encoded)
@@ -613,22 +670,33 @@ func (p *Provider) doStream(ctx context.Context, method, path string, headers ma
 		if err != nil {
 			return nil, &transportError{method: method, path: path, err: err}
 		}
-		if resp.StatusCode == http.StatusTooManyRequests && attempt < maxRateRetries {
-			wait := p.retryAfter(resp.Header.Get("Retry-After"))
-			_ = resp.Body.Close()
-			if err := p.sleep(ctx, wait); err != nil {
-				return nil, err
-			}
-			continue
-		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return resp, nil
 		}
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
-		return nil, parseStatusError(resp.StatusCode, raw)
+		statusErr := parseStatusError(resp.StatusCode, raw)
+		if resp.StatusCode == http.StatusTooManyRequests {
+			if statusErr.FreesAt.IsZero() {
+				switch {
+				case statusErr.retryAfter > 0:
+					statusErr.FreesAt = p.Now().Add(statusErr.retryAfter).UTC()
+				case statusErr.Window != "":
+					if wait, ok := p.parseRetryAfter(resp.Header.Get("Retry-After")); ok {
+						statusErr.FreesAt = p.Now().Add(wait).UTC()
+					}
+				}
+			}
+			if !statusErr.StartWindowExhausted() && attempt < maxRateRetries {
+				wait := p.retryAfter(resp.Header.Get("Retry-After"))
+				if err := p.sleep(ctx, wait); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
+		return nil, statusErr
 	}
-	return nil, &StatusError{Status: http.StatusTooManyRequests, Code: "rate_limited", Message: "too many 429 responses"}
 }
 
 func (p *Provider) doJSON(ctx context.Context, method, path string, headers map[string]string, payload, out any) error {
@@ -651,23 +719,97 @@ func (p *Provider) doJSON(ctx context.Context, method, path string, headers map[
 	return nil
 }
 
-func parseStatusError(status int, raw []byte) error {
+func parseStatusError(status int, raw []byte) *StatusError {
 	var envelope apiErrorEnvelope
-	if err := json.Unmarshal(raw, &envelope); err == nil && (envelope.Code != "" || envelope.Message != "") {
-		return &StatusError{Status: status, Code: envelope.Code, Message: envelope.Message}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return &StatusError{Status: status, Message: strings.TrimSpace(string(raw))}
 	}
-	return &StatusError{Status: status, Message: strings.TrimSpace(string(raw))}
+	var nested struct {
+		Code    string           `json:"code"`
+		Message string           `json:"message"`
+		Details *apiErrorDetails `json:"details"`
+	}
+	if trimmed := bytes.TrimSpace(envelope.Error); len(trimmed) > 0 && trimmed[0] == '{' {
+		_ = json.Unmarshal(trimmed, &nested)
+	}
+	window := envelope.Window
+	limit := envelope.Limit
+	cause := envelope.Cause
+	freesRaw := cmp.Or(envelope.FreesAt, envelope.NextStartAt)
+	retrySec := envelope.RetryAfterSeconds
+	if envelope.StartWindowFull != nil {
+		window = cmp.Or(window, envelope.StartWindowFull.Window)
+		limit = cmp.Or(limit, envelope.StartWindowFull.Limit)
+		freesRaw = cmp.Or(freesRaw, envelope.StartWindowFull.FreesAt)
+	}
+	if nested.Details != nil {
+		window = cmp.Or(window, nested.Details.Window)
+		limit = cmp.Or(limit, nested.Details.Limit)
+		cause = cmp.Or(cause, nested.Details.Cause)
+		freesRaw = cmp.Or(freesRaw, nested.Details.FreesAt, nested.Details.NextStartAt)
+		retrySec = cmp.Or(retrySec, nested.Details.RetryAfterSeconds)
+	}
+	statusErr := &StatusError{
+		Status:     status,
+		Code:       cmp.Or(envelope.Code, nested.Code),
+		Message:    cmp.Or(envelope.Message, nested.Message),
+		Window:     validStartWindow(window),
+		Limit:      max(limit, 0),
+		Cause:      validStartCause(cause),
+		FreesAt:    parseTimestamp(freesRaw),
+		retryAfter: time.Duration(max(retrySec, 0)) * time.Second,
+	}
+	if statusErr.Code == "" && statusErr.Message == "" && !statusErr.StartWindowExhausted() {
+		statusErr.Message = strings.TrimSpace(string(raw))
+	}
+	return statusErr
 }
 
-func (p *Provider) retryAfter(header string) time.Duration {
+func validStartWindow(window string) string {
+	switch window {
+	case "minute", "hour", "day":
+		return window
+	default:
+		return ""
+	}
+}
+
+func validStartCause(cause string) string {
+	switch cause {
+	case "trial", "plan", "cap", "ceiling":
+		return cause
+	default:
+		return ""
+	}
+}
+
+func parseTimestamp(raw string) time.Time {
+	if raw == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.UTC()
+}
+
+func (p *Provider) parseRetryAfter(header string) (time.Duration, bool) {
 	header = strings.TrimSpace(header)
 	if seconds, err := strconv.Atoi(header); err == nil && seconds > 0 {
-		return time.Duration(seconds) * time.Second
+		return time.Duration(seconds) * time.Second, true
 	}
 	if when, err := http.ParseTime(header); err == nil {
 		if wait := when.Sub(p.Now()); wait > 0 {
-			return wait
+			return wait, true
 		}
+	}
+	return 0, false
+}
+
+func (p *Provider) retryAfter(header string) time.Duration {
+	if wait, ok := p.parseRetryAfter(header); ok {
+		return wait
 	}
 	return pollInterval
 }
