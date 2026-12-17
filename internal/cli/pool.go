@@ -16,23 +16,6 @@ import (
 
 var ErrClaimUncertain = errors.New("claim allocation is uncertain")
 
-type UncertainClaimError struct {
-	Workspace string
-	Provider  string
-	Machine   string
-}
-
-func (e *UncertainClaimError) Error() string {
-	if e.Machine != "" {
-		return fmt.Sprintf("%s: %s workspace %s has an unverified create record for machine %s, which was not found at the provider; keeping its record instead of allocating again", ErrClaimUncertain.Error(), e.Provider, e.Workspace, e.Machine)
-	}
-	return fmt.Sprintf("%s: %s workspace %s has an unverified create record with no machine ID and no labelled machine at the provider; keeping its record instead of allocating again", ErrClaimUncertain.Error(), e.Provider, e.Workspace)
-}
-
-func (e *UncertainClaimError) Unwrap() error {
-	return ErrClaimUncertain
-}
-
 type poolClaim struct {
 	Workspace  string         `json:"workspace"`
 	Machine    string         `json:"machine"`
@@ -415,7 +398,7 @@ func (p *orcaPool) recoverUnverifiedNamed(ctx context.Context, lane string, reco
 		matched := matchingWorkspaceMachines(machines, record.Provider, lane)
 		if len(matched) == 0 {
 			p.session.Log.Warn("leaving an unverified workspace record in place because the provider read confirmed no machine", "lane", lane, "provider", record.Provider)
-			return &UncertainClaimError{Workspace: lane, Provider: record.Provider}
+			return fmt.Errorf("%w: %s workspace %s has an unverified create record with no machine ID and no labelled machine at the provider; keeping its record instead of allocating again", ErrClaimUncertain, record.Provider, lane)
 		}
 		p.session.Log.Warn("an incomplete workspace held under the claim name is removed and replaced", "lane", lane, "machine", record.Machine)
 		destroyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedStopWithin)
@@ -429,11 +412,12 @@ func (p *orcaPool) recoverUnverifiedNamed(ctx context.Context, lane string, reco
 	switch {
 	case errors.Is(err, providers.ErrNotFound):
 		p.session.Log.Warn("leaving an unverified workspace record in place because its machine was not found at the provider", "lane", lane, "provider", record.Provider, "machine", record.Machine)
-		return &UncertainClaimError{Workspace: lane, Provider: record.Provider, Machine: record.Machine}
+		return fmt.Errorf("%w: %s workspace %s has an unverified create record for machine %s, which was not found at the provider; keeping its record instead of allocating again", ErrClaimUncertain, record.Provider, lane, record.Machine)
 	case err != nil:
 		return fmt.Errorf("observe incomplete workspace %s: %w", lane, err)
 	case machine.ID != record.Machine || machine.Provider != record.Provider || machine.Labels[workspace.LabelWorkspace] != lane:
-		return fmt.Errorf("%s machine %s does not carry the ownership of workspace %s", record.Provider, record.Machine, lane)
+		p.session.Log.Warn("leaving an unverified workspace record in place because its machine lacks confirmed ownership", "lane", lane, "provider", record.Provider, "machine", record.Machine)
+		return fmt.Errorf("%w: %s machine %s does not carry the ownership of workspace %s; keeping its record instead of allocating again", ErrClaimUncertain, record.Provider, record.Machine, lane)
 	}
 	p.session.Log.Warn("an incomplete workspace held under the claim name is removed and replaced", "lane", lane, "machine", record.Machine)
 	if err := removeBrokenNamed(ctx, p.session, lane); err != nil {

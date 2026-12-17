@@ -2224,12 +2224,8 @@ func TestPoolClaimKeepsUncertainUnverifiedRecordOnEmptyProviderRead(t *testing.T
 		}
 
 		_, err = claimWorkspace(t.Context(), session, "ccu-step-0", "main")
-		var uncertain *UncertainClaimError
-		if !errors.Is(err, ErrClaimUncertain) || !errors.As(err, &uncertain) {
-			t.Fatalf("second claim = %v, want ErrClaimUncertain / *UncertainClaimError", err)
-		}
-		if uncertain.Workspace != "ccu-step-0" || uncertain.Provider != boat.Name || uncertain.Machine != "" {
-			t.Errorf("uncertain = %+v, want Workspace=ccu-step-0 Provider=boat Machine=''", uncertain)
+		if !errors.Is(err, ErrClaimUncertain) {
+			t.Fatalf("second claim = %v, want ErrClaimUncertain", err)
 		}
 		if creates.Load() != 1 || destroys.Load() != 0 || labelReads.Load() != 1 {
 			t.Errorf("creates=%d destroys=%d labelReads=%d, want 1/0/1", creates.Load(), destroys.Load(), labelReads.Load())
@@ -2242,7 +2238,7 @@ func TestPoolClaimKeepsUncertainUnverifiedRecordOnEmptyProviderRead(t *testing.T
 		}
 	})
 
-	t.Run("sprites timeout with Machine=name and not-found read", func(t *testing.T) {
+	t.Run("sprites timeout with Machine=name and not-found then unlabelled read", func(t *testing.T) {
 		t.Setenv("SPRITE_TOKEN", "")
 		t.Setenv("HOME", t.TempDir())
 		dir := t.TempDir()
@@ -2283,6 +2279,7 @@ func TestPoolClaimKeepsUncertainUnverifiedRecordOnEmptyProviderRead(t *testing.T
 			t.Fatal(err)
 		}
 		var creates, destroys, gets atomic.Int32
+		var spriteVisible atomic.Bool
 		provider.Runner = runnerFunc(func(_ context.Context, cmd providers.Command) (providers.Result, error) {
 			switch cmd.Args[0] {
 			case "create":
@@ -2295,6 +2292,9 @@ func TestPoolClaimKeepsUncertainUnverifiedRecordOnEmptyProviderRead(t *testing.T
 				switch cmd.Args[3] {
 				case "/v1/sprites/ccu-step-0":
 					gets.Add(1)
+					if spriteVisible.Load() {
+						return providers.Result{Stdout: []byte(`{"name":"ccu-step-0","status":"warm","created_at":"2026-12-16T23:00:00Z"}` + "\n200")}, nil
+					}
 					return providers.Result{Stdout: []byte("not found\n404")}, nil
 				case "/v1/sprites/pool-a":
 					return providers.Result{Stdout: []byte(`{"name":"pool-a","status":"warm","created_at":"2026-12-16T23:00:00Z"}` + "\n200")}, nil
@@ -2359,12 +2359,8 @@ func TestPoolClaimKeepsUncertainUnverifiedRecordOnEmptyProviderRead(t *testing.T
 
 		getsBefore := gets.Load()
 		_, err = claimWorkspace(t.Context(), session, "ccu-step-0", "main")
-		var uncertain *UncertainClaimError
-		if !errors.Is(err, ErrClaimUncertain) || !errors.As(err, &uncertain) {
-			t.Fatalf("second claim = %v, want ErrClaimUncertain / *UncertainClaimError", err)
-		}
-		if uncertain.Workspace != "ccu-step-0" || uncertain.Provider != sprites.Name || uncertain.Machine != "ccu-step-0" {
-			t.Errorf("uncertain = %+v, want Workspace=ccu-step-0 Provider=sprites Machine=ccu-step-0", uncertain)
+		if !errors.Is(err, ErrClaimUncertain) {
+			t.Fatalf("second claim = %v, want ErrClaimUncertain", err)
 		}
 		if creates.Load() != 1 || destroys.Load() != 0 || gets.Load() != getsBefore+1 {
 			t.Errorf("creates=%d destroys=%d gets=%d (before=%d), want 1/0/%d", creates.Load(), destroys.Load(), gets.Load(), getsBefore, getsBefore+1)
@@ -2374,6 +2370,22 @@ func TestPoolClaimKeepsUncertainUnverifiedRecordOnEmptyProviderRead(t *testing.T
 		}
 		if member, err := pool.load("pool-a"); err != nil || member == nil || member.State != memberReady || member.Lane != "" {
 			t.Errorf("pool-a = %+v, %v; want ready spare untouched", member, err)
+		}
+
+		spriteVisible.Store(true)
+		getsBefore = gets.Load()
+		_, err = claimWorkspace(t.Context(), session, "ccu-step-0", "main")
+		if !errors.Is(err, ErrClaimUncertain) {
+			t.Fatalf("third claim = %v, want ErrClaimUncertain", err)
+		}
+		if creates.Load() != 1 || destroys.Load() != 0 || gets.Load() != getsBefore+1 {
+			t.Errorf("after 200 lookup: creates=%d destroys=%d gets=%d (before=%d), want 1/0/%d", creates.Load(), destroys.Load(), gets.Load(), getsBefore, getsBefore+1)
+		}
+		if rec, err := session.Recorded("ccu-step-0"); err != nil || !rec.Unverified || rec.Machine != "ccu-step-0" {
+			t.Errorf("record after third claim = %+v, %v; want unverified Machine=ccu-step-0 record kept", rec, err)
+		}
+		if member, err := pool.load("pool-a"); err != nil || member == nil || member.State != memberReady || member.Lane != "" {
+			t.Errorf("pool-a after third claim = %+v, %v; want ready spare untouched", member, err)
 		}
 	})
 }
