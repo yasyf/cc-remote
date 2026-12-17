@@ -519,7 +519,7 @@ func (s *Session) create(ctx context.Context, name string, source Source, labels
 }
 
 func (s *Session) unmade(record *Record, cause error) error {
-	if errors.Is(cause, providers.ErrExists) {
+	if errors.Is(cause, providers.ErrExists) || (record.Machine == "" && startWindowExhausted(cause)) {
 		return errors.Join(cause, s.forget(record.Name))
 	}
 	if err := s.save(record); err != nil {
@@ -529,6 +529,11 @@ func (s *Session) unmade(record *Record, cause error) error {
 		return fmt.Errorf("%w; the provider returned no machine ID for %s, so its record is kept unverified and nothing is destroyed by name", cause, record.Name)
 	}
 	return fmt.Errorf("%w; %s was allocated as %s but not provisioned, so its record is kept: run destroy %s once the provider answers", cause, record.Name, record.Machine, record.Name)
+}
+
+func startWindowExhausted(err error) bool {
+	var status *boat.StatusError
+	return errors.As(err, &status) && status.StartWindowExhausted()
 }
 
 func (s *Session) reconcile(name string, recorded *Record) error {
