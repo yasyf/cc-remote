@@ -2096,6 +2096,9 @@ func TestBoatStartWindowExhaustionPropagatesThroughPoolClaimAndFill(t *testing.T
 	if !strings.Contains(err.Error(), "start_window_exhausted") || !strings.Contains(err.Error(), wantFreesAt.Format(time.RFC3339)) || strings.Contains(err.Error(), "secret-sentinel") {
 		t.Errorf("claimWorkspace error text = %q, want safe reason and freesAt without raw message", err.Error())
 	}
+	if _, recErr := session.Recorded("lane-a"); !errors.Is(recErr, workspace.ErrNotRecorded) {
+		t.Errorf("lane-a Recorded = %v, want ErrNotRecorded on explicit start-window refusal", recErr)
+	}
 
 	pool := openPool(session)
 	fill, err := pool.fill(t.Context())
@@ -2104,6 +2107,9 @@ func TestBoatStartWindowExhaustionPropagatesThroughPoolClaimAndFill(t *testing.T
 	}
 	if sleeps.Load() != 0 || creates.Load() != 2 {
 		t.Errorf("fill sleeps=%d creates=%d, want 0/2", sleeps.Load(), creates.Load())
+	}
+	if _, recErr := session.Recorded("pool-a"); !errors.Is(recErr, workspace.ErrNotRecorded) {
+		t.Errorf("pool-a Recorded = %v, want ErrNotRecorded on explicit start-window refusal", recErr)
 	}
 	member, loadErr := pool.load("pool-a")
 	if loadErr != nil || member == nil || member.State != memberFailed || member.Failure == nil {

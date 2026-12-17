@@ -136,8 +136,12 @@ func (p *orcaPool) reap(ctx context.Context, client orca.Client) (*orcaReaped, e
 		return nil, err
 	}
 	alive := make(map[string]bool, len(machines))
+	aliveWorkspace := make(map[string]bool, len(machines))
 	for _, machine := range machines {
 		alive[machine.ID] = true
+		if name := machine.Labels[workspace.LabelWorkspace]; name != "" {
+			aliveWorkspace[name] = true
+		}
 	}
 	saved, err := pairedEnvironments(ctx, client)
 	if err != nil {
@@ -157,12 +161,23 @@ func (p *orcaPool) reap(ctx context.Context, client orca.Client) (*orcaReaped, e
 		if ctx.Err() != nil {
 			return reaped, nil
 		}
-		machine := p.machineOf(member.Name)
+		record, recErr := p.session.Recorded(member.Name)
 		switch {
-		case !alive[machine]:
-			p.reapGone(ctx, client, member.Name, machine, saved, &reaped.Forgotten)
-		case member.State == memberReleased && len(reaped.Destroyed) < reapDestroys:
-			p.reapOne(ctx, client, member.Name, saved, true, &reaped.Destroyed)
+		case recErr == nil && record.Machine != "":
+			switch {
+			case !alive[record.Machine]:
+				p.reapGone(ctx, client, member.Name, record.Machine, saved, &reaped.Forgotten)
+			case member.State == memberReleased && len(reaped.Destroyed) < reapDestroys:
+				p.reapOne(ctx, client, member.Name, saved, true, &reaped.Destroyed)
+			}
+		case recErr == nil:
+			if member.State == memberFailed && member.Lane == "" && record.Unverified && !alive[member.Name] && !aliveWorkspace[member.Name] {
+				p.reapMachineless(ctx, member.Name, &reaped.Forgotten)
+			}
+		case errors.Is(recErr, workspace.ErrNotRecorded):
+			if !alive[member.Name] && !aliveWorkspace[member.Name] {
+				p.reapUnrecorded(ctx, client, member.Name, saved, &reaped.Forgotten)
+			}
 		}
 	}
 	names, err := recordNames(filepath.Dir(p.dir.Workspace("x")))
@@ -193,11 +208,86 @@ func (p *orcaPool) reap(ctx context.Context, client orca.Client) (*orcaReaped, e
 	return reaped, err
 }
 
-func (p *orcaPool) machineOf(name string) string {
-	if record, err := p.session.Recorded(name); err == nil && record.Machine != "" {
-		return record.Machine
+func (p *orcaPool) absent(ctx context.Context, name string) (bool, error) {
+	if named, ok := p.session.Provider.(interface {
+		HasNamed(context.Context, string) (bool, error)
+	}); ok {
+		exists, err := named.HasNamed(ctx, name)
+		if err != nil || exists {
+			return false, err
+		}
+	} else {
+		_, err := p.session.Provider.Get(ctx, name)
+		switch {
+		case errors.Is(err, providers.ErrNotFound):
+		case err != nil:
+			return false, err
+		default:
+			return false, nil
+		}
 	}
-	return name
+	labeled, err := p.session.Provider.List(ctx, map[string]string{workspace.LabelWorkspace: name})
+	if err != nil {
+		return false, err
+	}
+	return len(labeled) == 0, nil
+}
+
+func (p *orcaPool) reapMachineless(ctx context.Context, name string, into *[]string) {
+	unlockOrca, held, err := state.TryLock(p.dir.Orca(name) + ".lock")
+	if err != nil || !held {
+		return
+	}
+	defer unlockOrca()
+	unlockWorkspace, held, err := state.TryLock(p.dir.Workspace(name) + ".lock")
+	if err != nil || !held {
+		return
+	}
+	defer unlockWorkspace()
+	member, err := p.load(name)
+	if err != nil || member == nil || member.Provider != p.session.Kind || member.Profile != p.session.Profile || member.State != memberFailed || member.Lane != "" {
+		return
+	}
+	if recorded(p.dir.Orca(name)) {
+		return
+	}
+	record, err := p.session.Recorded(name)
+	if err != nil || record.Name != name || !record.Unverified || record.Machine != "" {
+		return
+	}
+	absent, err := p.absent(ctx, name)
+	switch {
+	case err != nil:
+		p.session.Log.Warn("the reaper could not confirm a machine-less failed workspace is absent, so its records stay", "workspace", name, "failure", failureOf(err).describe())
+		return
+	case !absent:
+		return
+	}
+	err = errors.Join(
+		state.Remove(p.dir.Workspace(name)),
+		state.Remove(p.dir.SSH(name)),
+		state.Remove(p.dir.Pool(name)),
+		state.Remove(p.dir.OrcaKept(name)),
+		state.Remove(p.dir.OrcaForwardLog(name)),
+		removeIdleLock(p.dir.OrcaProxyLock(name)),
+		state.Remove(p.dir.Orca(name)+".lock"),
+		state.Remove(p.dir.Workspace(name)+".lock"),
+	)
+	if err != nil {
+		p.session.Log.Warn("the reaper left a workspace whose cleanup failed, and the next fill tries again", "workspace", name, "failure", failureOf(err).describe())
+		return
+	}
+	*into = append(*into, name)
+}
+
+func (p *orcaPool) reapUnrecorded(ctx context.Context, client orca.Client, name string, saved map[string]bool, into *[]string) {
+	absent, err := p.absent(ctx, name)
+	switch {
+	case err != nil:
+		p.session.Log.Warn("the reaper could not confirm a missing machine is gone, so its records stay", "workspace", name, "machine", name, "failure", failureOf(err).describe())
+	case absent:
+		p.reapOne(ctx, client, name, saved, false, into)
+	}
 }
 
 func (p *orcaPool) reapGone(ctx context.Context, client orca.Client, name, machine string, saved map[string]bool, into *[]string) {

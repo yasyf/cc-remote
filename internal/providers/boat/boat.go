@@ -293,12 +293,11 @@ func (p *Provider) Create(ctx context.Context, spec providers.Spec) (providers.M
 	if err := p.ValidateSpec(spec); err != nil {
 		return providers.Machine{}, err
 	}
-	var existing sandboxesResponse
-	query := url.Values{"name": {spec.Name}, "limit": {"1"}}
-	if err := p.doJSON(ctx, http.MethodGet, "/sandboxes?"+query.Encode(), nil, nil, &existing); err != nil {
-		return providers.Machine{}, fmt.Errorf("check existing boat sandbox %s: %w", spec.Name, err)
+	exists, err := p.HasNamed(ctx, spec.Name)
+	if err != nil {
+		return providers.Machine{}, err
 	}
-	if len(existing.Sandboxes) > 0 {
+	if exists {
 		return providers.Machine{}, fmt.Errorf("boat sandbox %s: %w", spec.Name, providers.ErrExists)
 	}
 	var ttl *int
@@ -421,6 +420,24 @@ func (p *Provider) getSandbox(ctx context.Context, id string) (sandboxRecord, er
 	return out.Sandbox, nil
 }
 
+func (p *Provider) HasNamed(ctx context.Context, name string) (bool, error) {
+	var existing sandboxesResponse
+	query := url.Values{"name": {name}, "limit": {"1"}}
+	if err := p.doJSON(ctx, http.MethodGet, "/sandboxes?"+query.Encode(), nil, nil, &existing); err != nil {
+		return false, fmt.Errorf("check existing boat sandbox %s: %w", name, err)
+	}
+	if existing.Sandboxes == nil {
+		return false, fmt.Errorf("check existing boat sandbox %s: response omitted sandboxes", name)
+	}
+	if len(existing.Sandboxes) > 0 {
+		return true, nil
+	}
+	if existing.PageInfo.HasMore {
+		return false, fmt.Errorf("check existing boat sandbox %s: response returned no sandboxes with hasMore", name)
+	}
+	return false, nil
+}
+
 func (p *Provider) List(ctx context.Context, labels map[string]string) ([]providers.Machine, error) {
 	keys := slices.Sorted(maps.Keys(labels))
 	var machines []providers.Machine
@@ -437,11 +454,17 @@ func (p *Provider) List(ctx context.Context, labels map[string]string) ([]provid
 		if err := p.doJSON(ctx, http.MethodGet, "/sandboxes?"+query.Encode(), nil, nil, &out); err != nil {
 			return nil, fmt.Errorf("list boat sandboxes: %w", err)
 		}
+		if out.Sandboxes == nil {
+			return nil, errors.New("list boat sandboxes: response omitted sandboxes")
+		}
 		for _, box := range out.Sandboxes {
 			machines = append(machines, toMachine(box))
 		}
-		if !out.PageInfo.HasMore || out.PageInfo.NextCursor == "" {
+		if !out.PageInfo.HasMore {
 			return machines, nil
+		}
+		if out.PageInfo.NextCursor == "" {
+			return nil, errors.New("list boat sandboxes: response set hasMore with no nextCursor")
 		}
 		cursor = out.PageInfo.NextCursor
 	}
