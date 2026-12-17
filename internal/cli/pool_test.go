@@ -6,20 +6,35 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/yasyf/cc-remote/internal/config"
+	"github.com/yasyf/cc-remote/internal/images"
 	"github.com/yasyf/cc-remote/internal/providers"
+	"github.com/yasyf/cc-remote/internal/providers/boat"
 	"github.com/yasyf/cc-remote/internal/providers/providertest"
 	"github.com/yasyf/cc-remote/internal/providers/sprites"
 	"github.com/yasyf/cc-remote/internal/state"
 	"github.com/yasyf/cc-remote/internal/tailnet"
 	"github.com/yasyf/cc-remote/internal/workspace"
+	"github.com/yasyf/cc-remote/internal/workspace/workspacetest"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
 
 type runnerFunc func(context.Context, providers.Command) (providers.Result, error)
 
@@ -2079,5 +2094,298 @@ func TestPoolClaimFreshCancelTransientLookupFailurePreservesCleanupAndRevalidate
 		}
 		w.free("pool-a")
 		w.free("lane-a")
+	})
+}
+
+func TestPoolClaimKeepsUncertainUnverifiedRecordOnEmptyProviderRead(t *testing.T) {
+	now := time.Date(2026, 12, 16, 23, 0, 0, 0, time.UTC)
+
+	t.Run("boat timeout without machine ID and empty label result", func(t *testing.T) {
+		dir := t.TempDir()
+		invPath := filepath.Join(dir, "inventory.yaml")
+		if err := os.WriteFile(invPath, []byte("version: 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		inv, err := images.Load(invPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		boatTraits := (&boat.Provider{}).Traits()
+		scripts, err := images.Render(inv, "lean", boatTraits.ManagedSystemBins...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot := images.SnapshotName("lean", scripts.Fingerprint())
+		cfgPath := filepath.Join(dir, "config.yaml")
+		body := "repository: https://github.com/example/app\n" +
+			"ref: main\n" +
+			"provider: boat\n" +
+			"profile: lean\n" +
+			"state_dir: " + filepath.Join(dir, "state") + "\n" +
+			"providers:\n  boat:\n    ttl: 8h\n" +
+			"workspace_dirs:\n  boat: /home/user\n" +
+			"orca:\n  pool: { ready: 1 }\n" +
+			"profiles:\n  lean:\n    checkout: shallow\n    machine:\n      boat: { image: " + snapshot + ", size: large }\n" +
+			"inventory: ./inventory.yaml\n"
+		if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Orca.Keys = nil
+
+		var creates, destroys, labelReads atomic.Int32
+		provider, err := boat.New(boat.Config{TTL: boat.DefaultTTL, StateDir: filepath.Join(dir, "boat-state")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		provider.Token = func() (string, error) { return "boat_test", nil }
+		provider.Now = func() time.Time { return now }
+
+		session, err := workspace.Open(cfg, provider, boat.Name, "lean", platform(provider.Traits()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		session.Log = slog.New(slog.DiscardHandler)
+		session.Stderr = io.Discard
+		session.Token = func(context.Context) (string, error) { return workspacetest.Token, nil }
+		pool := openPool(session)
+		spareKey := pool.key
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodDelete:
+				destroys.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+			case r.Method == http.MethodGet && r.URL.Path == "/sandboxes":
+				if r.URL.Query().Get("label") == workspace.LabelWorkspace+"=ccu-step-0" {
+					labelReads.Add(1)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "sandboxes": []any{}, "pageInfo": map[string]any{"hasMore": false, "nextCursor": ""}})
+			case r.Method == http.MethodGet && r.URL.Path == "/sandboxes/sb_spare":
+				_ = json.NewEncoder(w).Encode(map[string]any{"sandbox": map[string]any{
+					"id":        "sb_spare",
+					"name":      "pool-a",
+					"state":     "ready",
+					"labels":    map[string]string{workspace.LabelWorkspace: "pool-a", workspace.LabelPool: spareKey},
+					"createdAt": now.Format(time.RFC3339),
+				}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		provider.Base = srv.URL
+		baseTransport := srv.Client().Transport
+		provider.Client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPost && req.URL.Path == "/sandboxes" {
+				creates.Add(1)
+				return nil, context.DeadlineExceeded
+			}
+			return baseTransport.RoundTrip(req)
+		})}
+		standInFill(t)
+
+		if _, err := claimWorkspace(t.Context(), session, "ccu-step-0", "main"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("first claim = %v, want context.DeadlineExceeded", err)
+		}
+		rec, err := session.Recorded("ccu-step-0")
+		if err != nil || !rec.Unverified || rec.Machine != "" {
+			t.Fatalf("record after first claim = %+v, %v; want unverified record with empty machine", rec, err)
+		}
+
+		states := session.Config.State()
+		if err := state.Save(states.Pool("pool-a"), &orcaMember{
+			SchemaVersion: orcaPoolSchema,
+			Name:          "pool-a",
+			Provider:      boat.Name,
+			Profile:       "lean",
+			Key:           pool.key,
+			State:         memberReady,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.Save(states.Workspace("pool-a"), &workspace.Record{
+			Name:      "pool-a",
+			Provider:  boat.Name,
+			Profile:   "lean",
+			Source:    workspace.Source{Ref: "main"},
+			Machine:   "sb_spare",
+			Image:     snapshot,
+			ImageSpec: scripts.Fingerprint(),
+			CreatedAt: now,
+			UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = claimWorkspace(t.Context(), session, "ccu-step-0", "main")
+		if !errors.Is(err, ErrClaimUncertain) {
+			t.Fatalf("second claim = %v, want ErrClaimUncertain", err)
+		}
+		if creates.Load() != 1 || destroys.Load() != 0 || labelReads.Load() != 1 {
+			t.Errorf("creates=%d destroys=%d labelReads=%d, want 1/0/1", creates.Load(), destroys.Load(), labelReads.Load())
+		}
+		if rec, err := session.Recorded("ccu-step-0"); err != nil || !rec.Unverified || rec.Machine != "" {
+			t.Errorf("record after second claim = %+v, %v; want unverified empty-machine record kept", rec, err)
+		}
+		if member, err := pool.load("pool-a"); err != nil || member == nil || member.State != memberReady || member.Lane != "" {
+			t.Errorf("pool-a = %+v, %v; want ready spare untouched", member, err)
+		}
+	})
+
+	t.Run("sprites timeout with Machine=name and not-found then unlabelled read", func(t *testing.T) {
+		t.Setenv("SPRITE_TOKEN", "")
+		t.Setenv("HOME", t.TempDir())
+		dir := t.TempDir()
+		invPath := filepath.Join(dir, "inventory.yaml")
+		if err := os.WriteFile(invPath, []byte("version: 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(dir, "config.yaml")
+		body := "repository: https://github.com/example/app\n" +
+			"ref: main\n" +
+			"provider: sprites\n" +
+			"profile: lean\n" +
+			"state_dir: " + filepath.Join(dir, "state") + "\n" +
+			"providers:\n  sprites:\n    org: test-org\n" +
+			"workspace_dirs:\n  sprites: /home/sprite\n" +
+			"orca:\n  pool: { ready: 1 }\n" +
+			"profiles:\n  lean:\n    checkout: shallow\n    machine:\n      sprites: {}\n" +
+			"inventory: ./inventory.yaml\n"
+		if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		helper, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		spriteStateDir := filepath.Join(dir, "sprites-state")
+		provider, err := sprites.New(sprites.Config{
+			Org:      "test-org",
+			CLI:      "sprite",
+			StateDir: spriteStateDir,
+			Helper:   helper,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var creates, destroys, gets atomic.Int32
+		var spriteVisible atomic.Bool
+		provider.Runner = runnerFunc(func(_ context.Context, cmd providers.Command) (providers.Result, error) {
+			switch cmd.Args[0] {
+			case "create":
+				creates.Add(1)
+				return providers.Result{}, context.DeadlineExceeded
+			case "destroy":
+				destroys.Add(1)
+				return providers.Result{}, errors.New("unexpected destroy")
+			case "api":
+				switch cmd.Args[3] {
+				case "/v1/sprites/ccu-step-0":
+					gets.Add(1)
+					if spriteVisible.Load() {
+						return providers.Result{Stdout: []byte(`{"name":"ccu-step-0","status":"warm","created_at":"2026-12-16T23:00:00Z"}` + "\n200")}, nil
+					}
+					return providers.Result{Stdout: []byte("not found\n404")}, nil
+				case "/v1/sprites/pool-a":
+					return providers.Result{Stdout: []byte(`{"name":"pool-a","status":"warm","created_at":"2026-12-16T23:00:00Z"}` + "\n200")}, nil
+				default:
+					t.Errorf("unexpected sprite api path %q", cmd.Args[3])
+					return providers.Result{Stdout: []byte("not found\n404")}, nil
+				}
+			default:
+				t.Errorf("unexpected sprite command %q", cmd.Args)
+				return providers.Result{}, errors.New("unexpected command")
+			}
+		})
+
+		session, err := workspace.Open(cfg, provider, sprites.Name, "lean", platform(provider.Traits()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		session.Log = slog.New(slog.DiscardHandler)
+		session.Stderr = io.Discard
+		session.Token = func(context.Context) (string, error) { return workspacetest.Token, nil }
+		standInFill(t)
+
+		if _, err := claimWorkspace(t.Context(), session, "ccu-step-0", "main"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("first claim = %v, want context.DeadlineExceeded", err)
+		}
+		rec, err := session.Recorded("ccu-step-0")
+		if err != nil || !rec.Unverified || rec.Machine != "ccu-step-0" {
+			t.Fatalf("record after first claim = %+v, %v; want unverified record with Machine=ccu-step-0", rec, err)
+		}
+
+		pool := openPool(session)
+		states := session.Config.State()
+		if err := state.Save(states.Pool("pool-a"), &orcaMember{
+			SchemaVersion: orcaPoolSchema,
+			Name:          "pool-a",
+			Provider:      sprites.Name,
+			Profile:       "lean",
+			Key:           pool.key,
+			State:         memberReady,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.Save(states.Workspace("pool-a"), &workspace.Record{
+			Name:      "pool-a",
+			Provider:  sprites.Name,
+			Profile:   "lean",
+			Source:    workspace.Source{Ref: "main"},
+			Machine:   "pool-a",
+			CreatedAt: now,
+			UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := (providers.Records{Dir: filepath.Join(spriteStateDir, sprites.Name, "machines")}).Save("pool-a", map[string]string{
+			workspace.LabelWorkspace: "pool-a",
+			workspace.LabelPool:      pool.key,
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+
+		getsBefore := gets.Load()
+		_, err = claimWorkspace(t.Context(), session, "ccu-step-0", "main")
+		if !errors.Is(err, ErrClaimUncertain) {
+			t.Fatalf("second claim = %v, want ErrClaimUncertain", err)
+		}
+		if creates.Load() != 1 || destroys.Load() != 0 || gets.Load() != getsBefore+1 {
+			t.Errorf("creates=%d destroys=%d gets=%d (before=%d), want 1/0/%d", creates.Load(), destroys.Load(), gets.Load(), getsBefore, getsBefore+1)
+		}
+		if rec, err := session.Recorded("ccu-step-0"); err != nil || !rec.Unverified || rec.Machine != "ccu-step-0" {
+			t.Errorf("record after second claim = %+v, %v; want unverified Machine=ccu-step-0 record kept", rec, err)
+		}
+		if member, err := pool.load("pool-a"); err != nil || member == nil || member.State != memberReady || member.Lane != "" {
+			t.Errorf("pool-a = %+v, %v; want ready spare untouched", member, err)
+		}
+
+		spriteVisible.Store(true)
+		getsBefore = gets.Load()
+		_, err = claimWorkspace(t.Context(), session, "ccu-step-0", "main")
+		if !errors.Is(err, ErrClaimUncertain) {
+			t.Fatalf("third claim = %v, want ErrClaimUncertain", err)
+		}
+		if creates.Load() != 1 || destroys.Load() != 0 || gets.Load() != getsBefore+1 {
+			t.Errorf("after 200 lookup: creates=%d destroys=%d gets=%d (before=%d), want 1/0/%d", creates.Load(), destroys.Load(), gets.Load(), getsBefore, getsBefore+1)
+		}
+		if rec, err := session.Recorded("ccu-step-0"); err != nil || !rec.Unverified || rec.Machine != "ccu-step-0" {
+			t.Errorf("record after third claim = %+v, %v; want unverified Machine=ccu-step-0 record kept", rec, err)
+		}
+		if member, err := pool.load("pool-a"); err != nil || member == nil || member.State != memberReady || member.Lane != "" {
+			t.Errorf("pool-a after third claim = %+v, %v; want ready spare untouched", member, err)
+		}
 	})
 }
