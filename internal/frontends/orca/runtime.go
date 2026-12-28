@@ -329,24 +329,41 @@ var (
 
 type Keys struct {
 	Key, Judge, TypeSafe, GitHub, Name, Email, Trunk, Gemini, Env []byte
-	GitHubApp, AWS                                                bool
+	GitHubApp, AWS, Grant                                         bool
 }
+
+var awsClearedVariables = []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"}
 
 func (a Agent) KeysEnv(k Keys) []byte {
 	judge := a.judge()
 	exports := [][2]string{{a.variable(), string(k.Key)}, {judge.variable(), string(k.Judge)}, {typesafeVariable, string(k.TypeSafe)}, {trunkVariable, string(k.Trunk)}, {geminiVariable, string(k.Gemini)}}
 	git := []string{"user.name", string(k.Name), "user.email", string(k.Email)}
-	if len(k.GitHub) > 0 {
-		exports = append(exports, [2]string{githubVariables[0], string(k.GitHub)})
-		git = append(git, "credential.https://github.com.helper", "", "credential.https://github.com.helper", "!gh auth git-credential")
-	}
-	if k.GitHubApp {
-		exports = append(exports, [2]string{githubAppVariable, GitHubAppFile})
-	}
-	if k.AWS {
-		exports = append(exports, [2]string{awsVariable, awsConfigFile}, [2]string{awsKeysVariable, awsKeysFile})
+	if k.Grant {
+		exports = append(exports, [2]string{awsVariable, awsConfigFile})
+		git = append(git,
+			"credential.https://github.com.useHttpPath", "true",
+			"credential.https://github.com.helper", "",
+			"credential.https://github.com.helper", "!python3 "+GrantHelperFile+" git",
+		)
+	} else {
+		if len(k.GitHub) > 0 {
+			exports = append(exports, [2]string{githubVariables[0], string(k.GitHub)})
+			git = append(git, "credential.https://github.com.helper", "", "credential.https://github.com.helper", "!gh auth git-credential")
+		}
+		if k.GitHubApp {
+			exports = append(exports, [2]string{githubAppVariable, GitHubAppFile})
+		}
+		if k.AWS {
+			exports = append(exports, [2]string{awsVariable, awsConfigFile}, [2]string{awsKeysVariable, awsKeysFile})
+		}
 	}
 	lines := []string{"unset " + strings.Join(slices.Concat(a.cleared(), judge.cleared()), " ")}
+	if k.Grant {
+		lines = append(lines,
+			"unset "+strings.Join(slices.Concat(githubVariables, []string{githubAppVariable, awsKeysVariable}, awsClearedVariables), " "),
+			`case ":${PATH-}:" in *:`+GrantBinDir+`:*) ;; *) export PATH="`+GrantBinDir+`${PATH:+:$PATH}" ;; esac`,
+		)
+	}
 	for _, export := range exports {
 		if export[1] != "" {
 			lines = append(lines, "export "+export[0]+"="+remote.Quote(export[1]))
