@@ -62,6 +62,8 @@ func (e *attachFault) Error() string {
 	return fmt.Sprintf("boat attach error (%s): %s", e.code, e.message)
 }
 
+func (e *attachFault) Unwrap() error { return providers.ErrDetachedLost }
+
 type commandRequest struct {
 	Command  string `json:"command"`
 	Detached bool   `json:"detached,omitempty"`
@@ -69,6 +71,17 @@ type commandRequest struct {
 
 type commandStartedResponse struct {
 	ProcessID int `json:"processId"`
+}
+
+type commandStatusResponse struct {
+	ProcessID        int    `json:"processId"`
+	Status           string `json:"status"`
+	Running          bool   `json:"running"`
+	ExitCode         *int   `json:"exitCode"`
+	Signal           string `json:"signal"`
+	OOMKilled        bool   `json:"oomKilled"`
+	StdoutNextOffset int    `json:"stdoutNextOffset"`
+	StderrNextOffset int    `json:"stderrNextOffset"`
 }
 
 type fileURLRequest struct {
@@ -139,14 +152,17 @@ func (p *Provider) runDetached(ctx context.Context, id string, cmd []string, std
 	if err != nil {
 		return 0, err
 	}
-	code, err := p.attach(ctx, id, pid, 0, stdout, stderr)
+	exit, err := p.attach(ctx, id, pid, 0, writeChunk(stdout), writeChunk(stderr))
 	if err != nil && ctx.Err() != nil {
 		killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), killTimeout)
 		defer cancel()
 		_ = p.Kill(killCtx, id, pid)
 		return 0, ctx.Err()
 	}
-	return code, err
+	if err != nil {
+		return 0, err
+	}
+	return exitCodeOf(exit), nil
 }
 
 func (p *Provider) Detach(ctx context.Context, id string, cmd []string, stdin io.Reader) (string, error) {
@@ -254,12 +270,73 @@ func (p *Provider) cleanupFile(ctx context.Context, id, path string) {
 }
 
 func (p *Provider) Attach(ctx context.Context, id, pid string, offset int, stdout io.Writer) (int, error) {
-	return p.attach(ctx, id, pid, offset, stdout, stdout)
+	sink := writeChunk(stdout)
+	exit, err := p.attach(ctx, id, pid, offset, sink, sink)
+	if err != nil {
+		return 0, err
+	}
+	return exitCodeOf(exit), nil
 }
 
-func (p *Provider) attach(ctx context.Context, id, pid string, offset int, stdout, stderr io.Writer) (int, error) {
+func (p *Provider) Follow(ctx context.Context, id, pid string, offset int, onChunk func(providers.DetachedChunk) error) (providers.DetachedExit, error) {
+	emit := func(data string, nextOffset int) error {
+		if onChunk == nil || len(data) == 0 {
+			return nil
+		}
+		return onChunk(providers.DetachedChunk{Data: data, Offset: nextOffset})
+	}
+	return p.attach(ctx, id, pid, offset, emit, emit)
+}
+
+func (p *Provider) Status(ctx context.Context, id, pid string) (providers.DetachedStatus, error) {
+	path := "/sandboxes/" + url.PathEscape(id) + "/commands/" + url.PathEscape(pid) + "?tailBytes=1"
+	var out commandStatusResponse
+	if err := p.doJSON(ctx, http.MethodGet, path, nil, nil, &out); err != nil {
+		return providers.DetachedStatus{}, mapDetachedError(id, "status command "+pid, err)
+	}
+	var state providers.DetachedState
+	switch out.Status {
+	case "running":
+		state = providers.DetachedRunning
+	case "exited":
+		state = providers.DetachedExited
+	case "lost":
+		state = providers.DetachedLost
+	default:
+		return providers.DetachedStatus{}, fmt.Errorf("boat status command %s on %s: unexpected status %q", pid, id, out.Status)
+	}
+	return providers.DetachedStatus{
+		State:     state,
+		ExitCode:  out.ExitCode,
+		Signal:    out.Signal,
+		OOMKilled: out.OOMKilled,
+		Offset:    out.StdoutNextOffset,
+	}, nil
+}
+
+func writeChunk(dst io.Writer) func(string, int) error {
+	if dst == nil {
+		return nil
+	}
+	return func(data string, _ int) error {
+		_, err := io.WriteString(dst, data)
+		return err
+	}
+}
+
+func exitCodeOf(exit providers.DetachedExit) int {
+	if exit.ExitCode != nil {
+		return *exit.ExitCode
+	}
+	if exit.Signal != "" {
+		return 128
+	}
+	return 0
+}
+
+func (p *Provider) attach(ctx context.Context, id, pid string, offset int, onOut, onErr func(string, int) error) (providers.DetachedExit, error) {
 	if offset < 0 {
-		return 0, fmt.Errorf("boat attach offset %d must be non-negative", offset)
+		return providers.DetachedExit{}, fmt.Errorf("boat attach offset %d must be non-negative", offset)
 	}
 	stdoutOffset, stderrOffset, faults := offset, 0, 0
 	for {
@@ -271,21 +348,21 @@ func (p *Provider) attach(ctx context.Context, id, pid string, offset int, stdou
 		resp, err := p.doStream(ctx, http.MethodGet, path, nil, nil)
 		if err != nil {
 			if ctx.Err() != nil {
-				return 0, ctx.Err()
+				return providers.DetachedExit{}, ctx.Err()
 			}
 			if isRecoverableAttachError(err) {
 				if sleepErr := p.sleep(ctx, reconnectDelay); sleepErr != nil {
-					return 0, sleepErr
+					return providers.DetachedExit{}, sleepErr
 				}
 				continue
 			}
-			return 0, mapSandboxNotFound(id, "attach command "+pid, err)
+			return providers.DetachedExit{}, mapDetachedError(id, "attach command "+pid, err)
 		}
 		read := stdoutOffset + stderrOffset
-		code, done, planned, streamErr := readAttachStream(resp.Body, &stdoutOffset, &stderrOffset, stdout, stderr)
+		exit, done, planned, streamErr := readAttachStream(resp.Body, &stdoutOffset, &stderrOffset, onOut, onErr)
 		_ = resp.Body.Close()
 		if done {
-			return code, nil
+			return exit, nil
 		}
 		if stdoutOffset+stderrOffset > read {
 			faults = 0
@@ -293,19 +370,19 @@ func (p *Provider) attach(ctx context.Context, id, pid string, offset int, stdou
 		if fault := (*attachFault)(nil); errors.As(streamErr, &fault) && faults < maxAttachFaults {
 			faults++
 			if err := p.sleep(ctx, faultDelay); err != nil {
-				return 0, err
+				return providers.DetachedExit{}, err
 			}
 			continue
 		}
 		if streamErr != nil {
-			return 0, streamErr
+			return providers.DetachedExit{}, streamErr
 		}
 		if ctx.Err() != nil {
-			return 0, ctx.Err()
+			return providers.DetachedExit{}, ctx.Err()
 		}
 		if !planned {
 			if err := p.sleep(ctx, reconnectDelay); err != nil {
-				return 0, err
+				return providers.DetachedExit{}, err
 			}
 		}
 	}
@@ -320,7 +397,7 @@ func isRecoverableAttachError(err error) bool {
 	return errors.As(err, &status) && (status.Status >= http.StatusInternalServerError || isRetryableStart(err))
 }
 
-func readAttachStream(body io.Reader, stdoutOffset, stderrOffset *int, stdout, stderr io.Writer) (int, bool, bool, error) {
+func readAttachStream(body io.Reader, stdoutOffset, stderrOffset *int, onOut, onErr func(string, int) error) (providers.DetachedExit, bool, bool, error) {
 	reader := bufio.NewReader(body)
 	for {
 		line, readErr := reader.ReadBytes('\n')
@@ -329,33 +406,33 @@ func readAttachStream(body io.Reader, stdoutOffset, stderrOffset *int, stdout, s
 			var frame commandAttachFrame
 			if err := json.Unmarshal(trimmed, &frame); err != nil {
 				if readErr != nil {
-					return 0, false, false, nil
+					return providers.DetachedExit{}, false, false, nil
 				}
-				return 0, false, false, fmt.Errorf("decode boat attach frame: %w", err)
+				return providers.DetachedExit{}, false, false, fmt.Errorf("decode boat attach frame: %w", err)
 			}
 			switch frame.Type {
 			case "attached", "heartbeat":
 			case "stdout":
-				if stdout != nil && len(frame.Data) > 0 {
-					if _, err := io.WriteString(stdout, frame.Data); err != nil {
-						return 0, false, false, err
-					}
-				}
 				if frame.NextOffset > *stdoutOffset {
 					*stdoutOffset = frame.NextOffset
 				} else {
 					*stdoutOffset += len(frame.Data)
 				}
-			case "stderr":
-				if stderr != nil && len(frame.Data) > 0 {
-					if _, err := io.WriteString(stderr, frame.Data); err != nil {
-						return 0, false, false, err
+				if onOut != nil && len(frame.Data) > 0 {
+					if err := onOut(frame.Data, *stdoutOffset); err != nil {
+						return providers.DetachedExit{}, false, false, err
 					}
 				}
+			case "stderr":
 				if frame.NextOffset > *stderrOffset {
 					*stderrOffset = frame.NextOffset
 				} else {
 					*stderrOffset += len(frame.Data)
+				}
+				if onErr != nil && len(frame.Data) > 0 {
+					if err := onErr(frame.Data, *stdoutOffset); err != nil {
+						return providers.DetachedExit{}, false, false, err
+					}
 				}
 			case "reconnect":
 				if frame.StdoutOffset > *stdoutOffset {
@@ -364,31 +441,35 @@ func readAttachStream(body io.Reader, stdoutOffset, stderrOffset *int, stdout, s
 				if frame.StderrOffset > *stderrOffset {
 					*stderrOffset = frame.StderrOffset
 				}
-				return 0, false, true, nil
+				return providers.DetachedExit{}, false, true, nil
 			case "exit":
+				if frame.StdoutOffset > *stdoutOffset {
+					*stdoutOffset = frame.StdoutOffset
+				}
+				if frame.StderrOffset > *stderrOffset {
+					*stderrOffset = frame.StderrOffset
+				}
 				if frame.Status == "lost" {
-					return 0, false, false, errors.New("boat detached command was lost")
+					return providers.DetachedExit{}, false, false, fmt.Errorf("boat detached command was lost: %w", providers.ErrDetachedLost)
 				}
-				if frame.ExitCode != nil {
-					return *frame.ExitCode, true, false, nil
-				}
-				if frame.Signal != "" {
-					return 128, true, false, nil
-				}
-				return 0, true, false, nil
+				return providers.DetachedExit{
+					ExitCode: frame.ExitCode,
+					Signal:   frame.Signal,
+					Offset:   *stdoutOffset,
+				}, true, false, nil
 			case "error":
-				return 0, false, false, &attachFault{code: frame.Error, message: frame.Message}
+				return providers.DetachedExit{}, false, false, &attachFault{code: frame.Error, message: frame.Message}
 			}
 		}
 		if readErr != nil {
-			return 0, false, false, nil
+			return providers.DetachedExit{}, false, false, nil
 		}
 	}
 }
 
 func (p *Provider) Kill(ctx context.Context, id, pid string) error {
 	err := p.doJSON(ctx, http.MethodDelete, "/sandboxes/"+url.PathEscape(id)+"/commands/"+url.PathEscape(pid), nil, nil, nil)
-	return mapSandboxNotFound(id, "kill command "+pid, err)
+	return mapDetachedError(id, "kill command "+pid, err)
 }
 
 func decodeBase64Lines(raw []byte) ([]byte, error) {
@@ -412,6 +493,21 @@ func decodeBase64Lines(raw []byte) ([]byte, error) {
 func isRetryableStart(err error) bool {
 	var status *StatusError
 	return errors.As(err, &status) && status.Status == http.StatusConflict && status.Code == "boat_starting"
+}
+
+func isSandboxNotReady(err error) bool {
+	var status *StatusError
+	return errors.As(err, &status) && status.Status == http.StatusConflict && status.Code == "sandbox_not_ready"
+}
+
+func mapDetachedError(id, action string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if isSandboxNotReady(err) {
+		return fmt.Errorf("boat %s on %s: %w: %w", action, id, providers.ErrDetachedLost, err)
+	}
+	return mapSandboxNotFound(id, action, err)
 }
 
 func mapSandboxNotFound(id, action string, err error) error {

@@ -72,12 +72,16 @@ type fakeSandbox struct {
 }
 
 type fakeDetached struct {
-	mu       sync.Mutex
-	cmd      *exec.Cmd
-	stdout   bytes.Buffer
-	stderr   bytes.Buffer
-	done     chan struct{}
-	exitCode int
+	mu        sync.Mutex
+	cmd       *exec.Cmd
+	stdout    bytes.Buffer
+	stderr    bytes.Buffer
+	done      chan struct{}
+	exitCode  int
+	status    string
+	noCode    bool
+	signal    string
+	oomKilled bool
 }
 
 type fakeSnapshot struct {
@@ -136,6 +140,7 @@ type fakeServer struct {
 	resumeReqs        []map[string]any
 	stopErr           *fakeAPIError
 	resumeErr         *fakeAPIError
+	statusTailBytes   []string
 	killedPIDs        []int
 	attachScript      func(w http.ResponseWriter, r *http.Request, id string, pid, stdoutOff, stderrOff int) bool
 }
@@ -363,6 +368,8 @@ func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		f.handleDeleteFile(w, r, parts[1])
 	case len(parts) == 3 && parts[0] == "sandboxes" && parts[2] == "commands" && r.Method == http.MethodPost:
 		f.handleCommands(w, r, parts[1])
+	case len(parts) == 4 && parts[0] == "sandboxes" && parts[2] == "commands" && r.Method == http.MethodGet:
+		f.handleGetCommand(w, r, parts[1], parts[3])
 	case len(parts) == 4 && parts[0] == "sandboxes" && parts[2] == "commands" && r.Method == http.MethodDelete:
 		f.handleKillCommand(w, parts[1], parts[3])
 	case len(parts) == 5 && parts[0] == "sandboxes" && parts[2] == "commands" && parts[4] == "stream" && r.Method == http.MethodGet:
@@ -879,6 +886,72 @@ func (f *fakeServer) handleCommands(w http.ResponseWriter, r *http.Request, id s
 	_ = enc.Encode(map[string]any{"type": "exit", "exitCode": exitCode, "success": exitCode == 0})
 }
 
+func (f *fakeServer) handleGetCommand(w http.ResponseWriter, r *http.Request, id, rawPID string) {
+	pid, err := strconv.Atoi(rawPID)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_pid", err.Error())
+		return
+	}
+	f.mu.Lock()
+	f.statusTailBytes = append(f.statusTailBytes, r.URL.Query().Get("tailBytes"))
+	box, boxOK := f.sandboxes[id]
+	var boxState string
+	if boxOK {
+		boxState = box.state
+	}
+	var proc *fakeDetached
+	if procs, ok := f.detached[id]; ok {
+		proc = procs[pid]
+	}
+	f.mu.Unlock()
+	if !boxOK {
+		writeErr(w, http.StatusNotFound, "not_found", "missing sandbox")
+		return
+	}
+	if boxState == "archived" || boxState == "error" {
+		writeErr(w, http.StatusConflict, "sandbox_not_ready", "sandbox is not ready")
+		return
+	}
+	if proc == nil {
+		writeErr(w, http.StatusNotFound, "not_found", "missing process")
+		return
+	}
+	running := false
+	select {
+	case <-proc.done:
+	default:
+		running = true
+	}
+	proc.mu.Lock()
+	status := proc.status
+	if status == "" {
+		if running {
+			status = "running"
+		} else {
+			status = "exited"
+		}
+	} else {
+		running = status == "running"
+	}
+	resp := map[string]any{
+		"ok":               true,
+		"processId":        pid,
+		"status":           status,
+		"running":          running,
+		"oomKilled":        proc.oomKilled,
+		"stdoutNextOffset": proc.stdout.Len(),
+		"stderrNextOffset": proc.stderr.Len(),
+	}
+	if !running && status == "exited" && !proc.noCode {
+		resp["exitCode"] = proc.exitCode
+	}
+	if proc.signal != "" {
+		resp["signal"] = proc.signal
+	}
+	proc.mu.Unlock()
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (f *fakeServer) handleAttachStream(w http.ResponseWriter, r *http.Request, id, rawPID string) {
 	pid, err := strconv.Atoi(rawPID)
 	if err != nil {
@@ -889,6 +962,11 @@ func (f *fakeServer) handleAttachStream(w http.ResponseWriter, r *http.Request, 
 	stderrOff, _ := strconv.Atoi(r.URL.Query().Get("stderrOffset"))
 	f.mu.Lock()
 	script := f.attachScript
+	box, boxOK := f.sandboxes[id]
+	var boxState string
+	if boxOK {
+		boxState = box.state
+	}
 	procs, ok := f.detached[id]
 	var proc *fakeDetached
 	if ok {
@@ -899,6 +977,14 @@ func (f *fakeServer) handleAttachStream(w http.ResponseWriter, r *http.Request, 
 		f.reconnected = true
 	}
 	f.mu.Unlock()
+	if !boxOK {
+		writeErr(w, http.StatusNotFound, "not_found", "missing sandbox")
+		return
+	}
+	if boxState == "archived" || boxState == "error" {
+		writeErr(w, http.StatusConflict, "sandbox_not_ready", "sandbox is not ready")
+		return
+	}
 	if proc == nil {
 		writeErr(w, http.StatusNotFound, "not_found", "missing process")
 		return
@@ -945,14 +1031,27 @@ func (f *fakeServer) handleKillCommand(w http.ResponseWriter, id, rawPID string)
 		return
 	}
 	f.mu.Lock()
+	box, boxOK := f.sandboxes[id]
+	var boxState string
+	if boxOK {
+		boxState = box.state
+	}
 	var proc *fakeDetached
 	if procs, ok := f.detached[id]; ok {
 		proc = procs[pid]
 	}
-	if proc != nil {
+	if boxOK && boxState != "archived" && boxState != "error" && proc != nil {
 		f.killedPIDs = append(f.killedPIDs, pid)
 	}
 	f.mu.Unlock()
+	if !boxOK {
+		writeErr(w, http.StatusNotFound, "not_found", "missing sandbox")
+		return
+	}
+	if boxState == "archived" || boxState == "error" {
+		writeErr(w, http.StatusConflict, "sandbox_not_ready", "sandbox is not ready")
+		return
+	}
 	if proc == nil {
 		writeErr(w, http.StatusNotFound, "not_found", "missing process")
 		return
@@ -1793,8 +1892,8 @@ func TestAttachRidesThroughServerErrorFramesUntilTheCommandExits(t *testing.T) {
 			var out bytes.Buffer
 			code, err := p.Attach(t.Context(), machine.ID, pid, 0, &out)
 			if tc.err != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.err) {
-					t.Fatalf("Attach = code %d, err %v; want an error naming %q", code, err, tc.err)
+				if err == nil || !strings.Contains(err.Error(), tc.err) || !errors.Is(err, providers.ErrDetachedLost) {
+					t.Fatalf("Attach = code %d, err %v; want ErrDetachedLost naming %q", code, err, tc.err)
 				}
 			} else if err != nil || code != tc.code {
 				t.Fatalf("Attach = code %d, err %v; want %d", code, err, tc.code)
@@ -2454,4 +2553,188 @@ func TestSuspendAndWakeArchivingStopOperations(t *testing.T) {
 			t.Errorf("resume requests = %d, want 1", gotResumes)
 		}
 	})
+}
+
+func TestStatusReportsRunningExitedSignaledLostAndErrors(t *testing.T) {
+	f := newFakeServer(t)
+	p, _ := f.provider(t)
+	machine, err := p.Create(t.Context(), providers.Spec{Name: "alpha", Image: "cc-remote-lean-0123456789abcdef", Size: "large"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sleeper, err := p.Detach(t.Context(), machine.ID, []string{"sleep", "60"}, nil)
+	if err != nil {
+		t.Fatalf("Detach(sleep) = %v", err)
+	}
+	status, err := p.Status(t.Context(), machine.ID, sleeper)
+	if err != nil {
+		t.Fatalf("Status(running) = %v", err)
+	}
+	if status.State != providers.DetachedRunning || status.ExitCode != nil {
+		t.Errorf("Status(running) = %+v, want running with nil exitCode", status)
+	}
+	if err := p.Kill(t.Context(), machine.ID, sleeper); err != nil {
+		t.Fatalf("Kill(sleep) = %v", err)
+	}
+
+	pid, err := p.Detach(t.Context(), machine.ID, []string{"sh", "-c", "printf 'hello'; exit 4"}, nil)
+	if err != nil {
+		t.Fatalf("Detach(exited) = %v", err)
+	}
+	pidInt, err := strconv.Atoi(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc := f.detachedProc(machine.ID, pidInt)
+	<-proc.done
+	status, err = p.Status(t.Context(), machine.ID, pid)
+	if err != nil {
+		t.Fatalf("Status(exited) = %v", err)
+	}
+	if status.State != providers.DetachedExited || status.ExitCode == nil || *status.ExitCode != 4 || status.Offset != 5 {
+		t.Errorf("Status(exited) = %+v, want exited code 4 offset 5", status)
+	}
+
+	proc.mu.Lock()
+	proc.noCode = true
+	proc.signal = "SIGKILL"
+	proc.oomKilled = true
+	proc.mu.Unlock()
+	status, err = p.Status(t.Context(), machine.ID, pid)
+	if err != nil {
+		t.Fatalf("Status(signaled) = %v", err)
+	}
+	if status.State != providers.DetachedExited || status.ExitCode != nil || status.Signal != "SIGKILL" || !status.OOMKilled {
+		t.Errorf("Status(signaled) = %+v, want exited nil code SIGKILL oomKilled", status)
+	}
+
+	proc.mu.Lock()
+	proc.status = "lost"
+	proc.mu.Unlock()
+	status, err = p.Status(t.Context(), machine.ID, pid)
+	if err != nil {
+		t.Fatalf("Status(lost) = %v", err)
+	}
+	if status.State != providers.DetachedLost {
+		t.Errorf("Status(lost) = %+v, want lost", status)
+	}
+
+	if _, err := p.Status(t.Context(), machine.ID, "99999"); !errors.Is(err, providers.ErrNotFound) {
+		t.Errorf("Status(missing pid) = %v, want ErrNotFound", err)
+	}
+
+	if err := p.Suspend(t.Context(), machine.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Status(t.Context(), machine.ID, pid); !errors.Is(err, providers.ErrDetachedLost) {
+		t.Errorf("Status(archived) = %v, want ErrDetachedLost", err)
+	}
+	if err := p.Kill(t.Context(), machine.ID, pid); !errors.Is(err, providers.ErrDetachedLost) {
+		t.Errorf("Kill(archived) = %v, want ErrDetachedLost", err)
+	}
+
+	if err := p.Destroy(t.Context(), machine.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Status(t.Context(), machine.ID, pid); !errors.Is(err, providers.ErrNotFound) {
+		t.Errorf("Status(destroyed) = %v, want ErrNotFound", err)
+	}
+
+	f.mu.Lock()
+	tails := slices.Clone(f.statusTailBytes)
+	f.mu.Unlock()
+	if len(tails) == 0 {
+		t.Fatal("no status requests recorded")
+	}
+	for i, tail := range tails {
+		if tail != "1" {
+			t.Errorf("statusTailBytes[%d] = %q, want \"1\"", i, tail)
+		}
+	}
+}
+
+func TestFollowStreamsChunksWithOffsetsResumesAfterDropAndReportsLoss(t *testing.T) {
+	f := newFakeServer(t)
+	f.reconnectOnce = true
+	p, _ := f.provider(t)
+	machine, err := p.Create(t.Context(), providers.Spec{Name: "alpha", Image: "cc-remote-lean-0123456789abcdef", Size: "large"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := p.Detach(t.Context(), machine.ID, []string{"sh", "-c", "printf '0123456789'; exit 7"}, nil)
+	if err != nil {
+		t.Fatalf("Detach = %v", err)
+	}
+
+	var chunks []providers.DetachedChunk
+	exit, err := p.Follow(t.Context(), machine.ID, pid, 0, func(chunk providers.DetachedChunk) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Follow(0) = %v", err)
+	}
+	if exit.ExitCode == nil || *exit.ExitCode != 7 || exit.Offset != 10 {
+		t.Fatalf("Follow(0) exit = %+v, want code 7 offset 10", exit)
+	}
+	wantChunks := []providers.DetachedChunk{
+		{Data: "01234", Offset: 5},
+		{Data: "56789", Offset: 10},
+	}
+	if !slices.Equal(chunks, wantChunks) {
+		t.Errorf("Follow(0) chunks = %+v, want %+v", chunks, wantChunks)
+	}
+
+	var tail []providers.DetachedChunk
+	exit, err = p.Follow(t.Context(), machine.ID, pid, 4, func(chunk providers.DetachedChunk) error {
+		tail = append(tail, chunk)
+		return nil
+	})
+	if err != nil || exit.ExitCode == nil || *exit.ExitCode != 7 || exit.Offset != 10 {
+		t.Fatalf("Follow(4) = %+v, %v; want code 7 offset 10", exit, err)
+	}
+	if !slices.Equal(tail, []providers.DetachedChunk{{Data: "456789", Offset: 10}}) {
+		t.Errorf("Follow(4) chunks = %+v, want [{456789 10}]", tail)
+	}
+
+	var empty []providers.DetachedChunk
+	exit, err = p.Follow(t.Context(), machine.ID, pid, 10, func(chunk providers.DetachedChunk) error {
+		empty = append(empty, chunk)
+		return nil
+	})
+	if err != nil || exit.ExitCode == nil || *exit.ExitCode != 7 || exit.Offset != 10 || len(empty) != 0 {
+		t.Fatalf("Follow(10) = exit %+v, chunks %+v, err %v; want code 7 offset 10 no chunks", exit, empty, err)
+	}
+
+	f.mu.Lock()
+	f.attachScript = func(w http.ResponseWriter, _ *http.Request, _ string, pid, _, _ int) bool {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusOK)
+		enc := json.NewEncoder(w)
+		_ = enc.Encode(map[string]any{"type": "attached", "processId": pid})
+		_ = enc.Encode(map[string]any{"type": "exit", "status": "lost"})
+		return true
+	}
+	f.mu.Unlock()
+	if _, err := p.Follow(t.Context(), machine.ID, pid, 0, nil); !errors.Is(err, providers.ErrDetachedLost) {
+		t.Errorf("Follow(lost frame) = %v, want ErrDetachedLost", err)
+	}
+
+	f.mu.Lock()
+	f.attachScript = nil
+	f.mu.Unlock()
+	if err := p.Suspend(t.Context(), machine.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Follow(t.Context(), machine.ID, pid, 0, nil); !errors.Is(err, providers.ErrDetachedLost) {
+		t.Errorf("Follow(archived) = %v, want ErrDetachedLost", err)
+	}
+
+	if err := p.Destroy(t.Context(), machine.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Follow(t.Context(), machine.ID, pid, 0, nil); !errors.Is(err, providers.ErrNotFound) {
+		t.Errorf("Follow(destroyed) = %v, want ErrNotFound", err)
+	}
 }

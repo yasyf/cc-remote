@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -22,7 +23,23 @@ type record struct {
 	Steps   map[string]string `json:"steps,omitempty"`
 }
 
-func (r Records) path(id string) string { return filepath.Join(r.Dir, id+".json") }
+func (r Records) path(id string) string     { return filepath.Join(r.Dir, id+".json") }
+func (r Records) lockPath(id string) string { return r.path(id) + ".lock" }
+
+func (r Records) withLock(id string, fn func() error) (err error) {
+	if err := os.MkdirAll(r.Dir, 0o700); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(r.lockPath(id), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, lock.Close()) }()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	return fn()
+}
 
 func (r Records) read(id string) (record, bool, error) {
 	raw, err := os.ReadFile(r.path(id))
@@ -72,27 +89,31 @@ func (r Records) Step(id, step string) (string, bool, error) {
 }
 
 func (r Records) SaveStep(id, step, pid string) error {
-	saved, _, err := r.read(id)
-	if err != nil {
-		return err
-	}
-	if saved.Steps == nil {
-		saved.Steps = map[string]string{}
-	}
-	saved.Steps[step] = pid
-	return r.write(id, saved)
+	return r.withLock(id, func() error {
+		saved, _, err := r.read(id)
+		if err != nil {
+			return err
+		}
+		if saved.Steps == nil {
+			saved.Steps = map[string]string{}
+		}
+		saved.Steps[step] = pid
+		return r.write(id, saved)
+	})
 }
 
 func (r Records) RemoveStep(id, step string) error {
-	saved, ok, err := r.read(id)
-	if err != nil || !ok {
-		return err
-	}
-	if _, found := saved.Steps[step]; !found {
-		return nil
-	}
-	delete(saved.Steps, step)
-	return r.write(id, saved)
+	return r.withLock(id, func() error {
+		saved, ok, err := r.read(id)
+		if err != nil || !ok {
+			return err
+		}
+		if _, found := saved.Steps[step]; !found {
+			return nil
+		}
+		delete(saved.Steps, step)
+		return r.write(id, saved)
+	})
 }
 
 func WriteFileAtomic(path string, data []byte, perm fs.FileMode) error {
@@ -111,10 +132,13 @@ func WriteFileAtomic(path string, data []byte, perm fs.FileMode) error {
 }
 
 func (r Records) Remove(id string) error {
-	if err := os.Remove(r.path(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+	remove := func(path string) error {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
 	}
-	return nil
+	return errors.Join(remove(r.path(id)), remove(r.lockPath(id)))
 }
 
 var machineName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
