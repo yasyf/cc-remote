@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -11,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/spf13/cobra"
 
 	"github.com/yasyf/cc-remote/internal/config"
 	"github.com/yasyf/cc-remote/internal/frontends/orca"
@@ -39,13 +43,14 @@ func TestCaptureKeysWithoutTheAgentKeyCapturesTheRest(t *testing.T) {
 	}
 }
 
-// keysMachine runs each pushed script with sh, its memory directory moved under shm.
 type keysMachine struct {
 	providers.Provider
-	shm string
+	shm  string
+	cmds [][]string
 }
 
 func (m *keysMachine) Exec(ctx context.Context, _ string, cmd []string, stdin io.Reader) (providers.Result, error) {
+	m.cmds = append(m.cmds, append([]string(nil), cmd...))
 	script := strings.ReplaceAll(cmd[len(cmd)-1], "/dev/shm/cc-remote", m.shm)
 	run := exec.CommandContext(ctx, "sh", "-c", script)
 	run.Stdin = stdin
@@ -81,7 +86,7 @@ func TestPushKeysLeavesOutAFailingKeyAndNamesWhyButRefusesWithoutTheAgentKey(t *
 		config.KeyGitHubApp: failing,
 	}
 	m := &keysMachine{shm: filepath.Join(t.TempDir(), "shm")}
-	expires, missing, err := pushKeys(t.Context(), m, state.Dir(t.TempDir()), keys, firstAuthor, "bx_1")
+	expires, missing, err := pushKeys(t.Context(), m, state.Dir(t.TempDir()), keys, firstAuthor, "bx_1", nil)
 	if err != nil || expires != nil {
 		t.Fatalf("pushKeys with failing trunk and github_app = %v, %v; want a push with no expiry", expires, err)
 	}
@@ -103,7 +108,7 @@ func TestPushKeysLeavesOutAFailingKeyAndNamesWhyButRefusesWithoutTheAgentKey(t *
 
 	keys[config.KeyGitHubApp] = script("app", `echo '{"token":"ghs-app","expires_at":"2026-12-13T14:00:00Z"}'`)
 	delete(keys, config.KeyTrunk)
-	expires, missing, err = pushKeys(t.Context(), m, state.Dir(t.TempDir()), keys, firstAuthor, "bx_1")
+	expires, missing, err = pushKeys(t.Context(), m, state.Dir(t.TempDir()), keys, firstAuthor, "bx_1", nil)
 	if err != nil || missing != nil || expires == nil || !expires.Equal(time.Date(2026, 12, 13, 14, 0, 0, 0, time.UTC)) {
 		t.Fatalf("pushKeys with every key = %v, %v, %v; want the app token's expiry and nothing missing", expires, missing, err)
 	}
@@ -112,7 +117,7 @@ func TestPushKeysLeavesOutAFailingKeyAndNamesWhyButRefusesWithoutTheAgentKey(t *
 	}
 
 	keys[config.KeyAnthropic] = failing
-	if _, _, err := pushKeys(t.Context(), m, state.Dir(t.TempDir()), keys, firstAuthor, "bx_2"); err == nil || !strings.HasPrefix(err.Error(), "key command") {
+	if _, _, err := pushKeys(t.Context(), m, state.Dir(t.TempDir()), keys, firstAuthor, "bx_2", nil); err == nil || !strings.HasPrefix(err.Error(), "key command") {
 		t.Errorf("pushKeys with a failing Claude key = %v; want a refusal", err)
 	}
 }
@@ -136,7 +141,7 @@ func TestPushKeysWithAFailingKeyLeavesTheExportsAnEarlierPushForTheSameKeysWrote
 	m := &keysMachine{shm: filepath.Join(t.TempDir(), "shm")}
 	push := func() map[string]string {
 		t.Helper()
-		_, missing, err := pushKeys(t.Context(), m, state.Dir(t.TempDir()), keys, firstAuthor, "bx_1")
+		_, missing, err := pushKeys(t.Context(), m, state.Dir(t.TempDir()), keys, firstAuthor, "bx_1", nil)
 		if err != nil {
 			t.Fatalf("pushKeys = %v", err)
 		}
@@ -177,5 +182,153 @@ func TestPushKeysWithAFailingKeyLeavesTheExportsAnEarlierPushForTheSameKeysWrote
 	}
 	if got := m.file(t, orca.KeysFile); strings.Contains(got, "sk-anthropic") || !strings.HasPrefix(got, orca.KeysHeader([]string{"github", "github_app"})+"\n") {
 		t.Errorf("a push for fewer keys with one failing kept exports %q; want only the keys it was asked for", got)
+	}
+}
+
+func TestPushKeysWithGrantSkipsLocalAWSAndGitHubMintingAndClearsStaleFiles(t *testing.T) {
+	dir := t.TempDir()
+	script := func(name, body string) []string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return []string{path}
+	}
+	ranMarker := filepath.Join(dir, "ran")
+	forbidden := script("forbidden", "echo called >> "+ranMarker+"; exit 99")
+	keys := map[string][]string{
+		config.KeyAnthropic: script("anthropic", "echo sk-anthropic"),
+		config.KeyTrunk:     script("trunk", "echo trunk-key"),
+		config.KeyAWS:       forbidden,
+		config.KeyGitHub:    forbidden,
+		config.KeyGitHubApp: forbidden,
+	}
+
+	shm := filepath.Join(t.TempDir(), "shm")
+	if err := os.MkdirAll(shm, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, stale := range []string{"aws.json", "aws-credentials", "github-app.json"} {
+		if err := os.WriteFile(filepath.Join(shm, stale), []byte("stale"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nonGrantHeader := orca.KeysHeader([]string{"anthropic", "trunk"})
+	if err := os.WriteFile(filepath.Join(shm, "keys.env"), []byte(nonGrantHeader+"\nexport GH_TOKEN=old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &keysMachine{shm: shm}
+	grant := &grantSpec{
+		URL:   "https://creds.example.test",
+		Grant: []byte("grant-sentinel-9182"),
+		Repo:  "acme/widget",
+	}
+	expires, missing, err := pushKeys(t.Context(), m, state.Dir(t.TempDir()), keys, firstAuthor, "bx_1", grant)
+	if err != nil || expires != nil || missing != nil {
+		t.Fatalf("pushKeys with grant = %v, %v, %v; want no expiry, nothing missing, nil err", expires, missing, err)
+	}
+	if _, err := os.Stat(ranMarker); !os.IsNotExist(err) {
+		t.Fatalf("caller ran a local AWS or GitHub key command despite grant")
+	}
+	for _, argv := range m.cmds {
+		for _, arg := range argv {
+			if strings.Contains(arg, "grant-sentinel-9182") {
+				t.Errorf("remote exec argv carried the grant secret")
+			}
+		}
+	}
+	for _, stale := range []string{"aws.json", "aws-credentials", "github-app.json"} {
+		if _, err := os.Stat(filepath.Join(shm, stale)); !os.IsNotExist(err) {
+			t.Errorf("stale %s survived grant push", stale)
+		}
+	}
+
+	var stored struct {
+		URL   string `json:"url"`
+		Grant string `json:"grant"`
+		Repo  string `json:"repo"`
+	}
+	if err := json.Unmarshal([]byte(m.file(t, orca.GrantFile)), &stored); err != nil {
+		t.Fatalf("decode credentials.json: %v", err)
+	}
+	if stored.URL != grant.URL || stored.Grant != string(grant.Grant) || stored.Repo != grant.Repo {
+		t.Errorf("credentials.json = %+v; want %s / %s", stored, grant.URL, grant.Repo)
+	}
+	env := m.file(t, orca.KeysFile)
+	if !strings.Contains(env, "ANTHROPIC_API_KEY=sk-anthropic") || !strings.Contains(env, "TRUNK_MERGE_API_KEY=trunk-key") {
+		t.Errorf("grant push dropped non-AWS/GitHub keys: %q", env)
+	}
+	if strings.Contains(env, "export GH_TOKEN=") || strings.Contains(env, "export AWS_SHARED_CREDENTIALS_FILE=") || strings.Contains(env, "export CCX_GITHUB_APP_TOKEN_FILE=") {
+		t.Errorf("grant keys.env exported static AWS or GitHub vars: %q", env)
+	}
+
+	keys[config.KeyTrunk] = script("failing-trunk", "exit 1")
+	if _, missing, err := pushKeys(t.Context(), m, state.Dir(t.TempDir()), keys, firstAuthor, "bx_1", grant); err != nil || len(missing) != 1 {
+		t.Fatalf("repeat grant push with failing trunk = %v, %v; want missing trunk", missing, err)
+	}
+	if got := m.file(t, orca.KeysFile); got != env {
+		t.Errorf("repeat grant push with failing trunk overwrote earlier grant exports")
+	}
+
+	if err := os.WriteFile(filepath.Join(shm, "keys.env"), []byte(nonGrantHeader+"\nexport GH_TOKEN=old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, missing, err := pushKeys(t.Context(), m, state.Dir(t.TempDir()), keys, firstAuthor, "bx_1", grant); err != nil || len(missing) != 1 {
+		t.Fatalf("transition grant push with failing trunk = %v, %v; want missing trunk", missing, err)
+	}
+	if got := m.file(t, orca.KeysFile); strings.Contains(got, "GH_TOKEN=old") || !strings.Contains(got, "credential-service") {
+		t.Errorf("grant push with a failing optional key kept stale non-grant exports: %q", got)
+	}
+}
+
+func TestReadGrantRejectsInvalidInputs(t *testing.T) {
+	dir := t.TempDir()
+	writeFile := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	validFile := writeFile("valid", "grant-abc123\n")
+	emptyFile := writeFile("empty", "   \n")
+	multilineFile := writeFile("multiline", "grant-secret-part1\ngrant-secret-part2\n")
+
+	for _, tt := range []struct {
+		name     string
+		rawURL   string
+		path     string
+		wantText string
+	}{
+		{"url without grant file", "https://creds.example.test", "", "passed together"},
+		{"grant file without url", "", validFile, "passed together"},
+		{"http url", "http://creds.example.test", validFile, "https URL"},
+		{"url with userinfo", "https://user@creds.example.test", validFile, "https URL"},
+		{"url with query", "https://creds.example.test?a=1", validFile, "https URL"},
+		{"url with fragment", "https://creds.example.test#frag", validFile, "https URL"},
+		{"empty grant", "https://creds.example.test", emptyFile, "empty"},
+		{"multiline grant", "https://creds.example.test", multilineFile, "single bearer token"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := &cobra.Command{}
+			_, err := readGrant(cmd, tt.rawURL, tt.path)
+			if err == nil || !strings.Contains(err.Error(), tt.wantText) {
+				t.Fatalf("readGrant(%q, %q) = %v; want %q", tt.rawURL, tt.path, err, tt.wantText)
+			}
+			if strings.Contains(err.Error(), "grant-secret-part1") {
+				t.Errorf("readGrant error disclosed grant bytes: %v", err)
+			}
+		})
+	}
+
+	cmd := &cobra.Command{}
+	cmd.SetIn(strings.NewReader("  grant-from-stdin \n"))
+	got, err := readGrant(cmd, "https://creds.example.test/prefix///", "-")
+	if err != nil {
+		t.Fatalf("readGrant(stdin) = %v", err)
+	}
+	if got.URL != "https://creds.example.test/prefix" || !bytes.Equal(got.Grant, []byte("grant-from-stdin")) {
+		t.Errorf("readGrant(stdin) = %q / %q; want normalized URL and trimmed grant", got.URL, got.Grant)
 	}
 }
