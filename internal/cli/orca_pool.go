@@ -629,7 +629,7 @@ func (p *orcaPool) build(ctx context.Context, spare *reservation) error {
 func (p *orcaPool) retire(ctx context.Context, member *orcaMember) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedStopWithin)
 	defer cancel()
-	if record, err := p.session.Recorded(member.Name); err == nil && !record.Unverified {
+	if record, err := p.session.Recorded(member.Name); err == nil && record.Machine != "" {
 		if err := p.session.Destroy(ctx, member.Name); err != nil {
 			p.session.Log.Warn("a failed warm workspace create left a machine its destroy could not remove", "workspace", member.Name, "failure", failureOf(err).describe())
 		}

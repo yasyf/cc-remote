@@ -629,10 +629,17 @@ func TestCreateNamesTheStepThatFailed(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			p, fake := newProvider(t)
 			tt.edit(fake)
-			_, err := p.Create(t.Context(), tt.spec)
+			machine, err := p.Create(t.Context(), tt.spec)
 			var failed *CreateError
 			if !errors.As(err, &failed) || failed.Step != tt.step {
 				t.Fatalf("Create = %v, want a failure at %s", err, tt.step)
+			}
+			wantID := ""
+			if tt.ambiguous {
+				wantID = tt.spec.Name
+			}
+			if machine.ID != wantID {
+				t.Errorf("Create machine = %+v, want ID %q", machine, wantID)
 			}
 			status, exit := 0, 0
 			var answered *StatusError
