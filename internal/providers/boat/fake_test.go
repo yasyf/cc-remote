@@ -2553,6 +2553,8 @@ func TestSuspendAndWakeArchivingStopOperations(t *testing.T) {
 			t.Errorf("resume requests = %d, want 1", gotResumes)
 		}
 	})
+}
+
 func TestStatusReportsRunningExitedSignaledLostAndErrors(t *testing.T) {
 	f := newFakeServer(t)
 	p, _ := f.provider(t)
