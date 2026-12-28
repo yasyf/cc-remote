@@ -65,7 +65,7 @@ func (r *rejecting) Create(ctx context.Context, spec providers.Spec) (providers.
 	}
 	r.creates.Add(1)
 	rejected := &providers.CommandError{Command: "sprite create -o test --skip-console " + spec.Name, Result: providers.Result{ExitCode: 1, Stderr: []byte("fatal: sk-leakedsecret rejected https://api.sprites.dev/v1/sprites?token=sk-leakedsecret")}}
-	return providers.Machine{ID: spec.Name, Provider: "fake", State: providers.StateUnknown}, &sprites.CreateError{Step: sprites.StepCommand, Err: fmt.Errorf("sprite %s: whether the create allocated it is unknown: %w", spec.Name, rejected)}
+	return providers.Machine{}, &sprites.CreateError{Step: sprites.StepCommand, Err: fmt.Errorf("sprite %s: whether the create allocated it is unknown: %w", spec.Name, rejected)}
 }
 
 func newWarmPool(t *testing.T, names ...string) *firstWorker {
@@ -1490,23 +1490,24 @@ func TestThePublicFillRecordsOnlyTheFailedStepAndMetadata(t *testing.T) {
 		script  string
 		want    string
 		failure string
+		machine string
 		calls   string
 	}{
 		{
 			"a lookup the CLI cannot make", spriteFails,
-			"exit 1 and HTTP status unknown at create.preflight", `{"step":"create.preflight","class":"exit","exit":1,"httpStatus":null,"bytes":0,"sha256":""}`, "api\n",
+			"exit 1 and HTTP status unknown at create.preflight", `{"step":"create.preflight","class":"exit","exit":1,"httpStatus":null,"bytes":0,"sha256":""}`, "", "api\n",
 		},
 		{
 			"a lookup the API refuses", `printf '{"error":"fatal: sk-leakedsecret answered by the synthetic provider"}\n503'` + "\n",
-			"exit unknown and HTTP status 503 at create.preflight", `{"step":"create.preflight","class":"http","exit":null,"httpStatus":503,"bytes":0,"sha256":""}`, "api\n",
+			"exit unknown and HTTP status 503 at create.preflight", `{"step":"create.preflight","class":"http","exit":null,"httpStatus":503,"bytes":0,"sha256":""}`, "", "api\n",
 		},
 		{
 			"a create the CLI rejects", `if [ "$1" = create ]; then echo 'fatal: sk-leakedsecret answered by the synthetic provider' >&2; exit 1; fi` + "\n" + absent,
-			"exit 1 and HTTP status unknown at create.command", `{"step":"create.command","class":"exit","exit":1,"httpStatus":null,"bytes":0,"sha256":""}`, "api\ncreate\napi\n",
+			"exit 1 and HTTP status unknown at create.command", `{"step":"create.command","class":"exit","exit":1,"httpStatus":null,"bytes":0,"sha256":""}`, "", "api\ncreate\napi\n",
 		},
 		{
 			"a readback the API refuses", `if [ "$1" = create ]; then : > "$SPRITE_CALLS.created"; exit 0; fi` + "\n" + `if [ -e "$SPRITE_CALLS.created" ]; then printf '{"error":"fatal: sk-leakedsecret answered by the synthetic provider"}\n500'; exit 0; fi` + "\n" + absent,
-			"exit unknown and HTTP status 500 at create.readback", `{"step":"create.readback","class":"http","exit":null,"httpStatus":500,"bytes":0,"sha256":""}`, "api\ncreate\napi\n",
+			"exit unknown and HTTP status 500 at create.readback", `{"step":"create.readback","class":"http","exit":null,"httpStatus":500,"bytes":0,"sha256":""}`, "pool-a", "api\ncreate\napi\napi\n",
 		},
 	}
 	for _, tt := range tests {
@@ -1528,8 +1529,8 @@ func TestThePublicFillRecordsOnlyTheFailedStepAndMetadata(t *testing.T) {
 				t.Errorf("failure = %s, %v; want %s", failure, err, tt.failure)
 			}
 			record := &workspace.Record{}
-			if _, err := state.Load(states.Workspace("pool-a"), record); err != nil || !record.Unverified || record.Machine != "pool-a" {
-				t.Errorf("workspace pool-a = %+v, %v; want its record kept unverified", record, err)
+			if _, err := state.Load(states.Workspace("pool-a"), record); err != nil || !record.Unverified || record.Machine != tt.machine {
+				t.Errorf("workspace pool-a = %+v, %v; want its record kept unverified with machine %q", record, err, tt.machine)
 			}
 			for _, stored := range []string{states.Pool("pool-a"), states.Workspace("pool-a")} {
 				raw, err := os.ReadFile(stored)
@@ -1573,8 +1574,8 @@ func TestAFillKeepsItsReadySpareWhenAParallelCreateIsRejected(t *testing.T) {
 		t.Errorf("the pool record kept provider output: %s, %v", stored, err)
 	}
 	record := &workspace.Record{}
-	if _, err := state.Load(w.session.Config.State().Workspace("pool-b"), record); err != nil || !record.Unverified || record.Machine != "pool-b" {
-		t.Errorf("workspace pool-b = %+v, %v; want its record kept unverified", record, err)
+	if _, err := state.Load(w.session.Config.State().Workspace("pool-b"), record); err != nil || !record.Unverified || record.Machine != "" {
+		t.Errorf("workspace pool-b = %+v, %v; want its record kept unverified without a machine ID", record, err)
 	}
 	creates := 0
 	for _, call := range w.provider.Calls() {
@@ -2130,5 +2131,157 @@ func TestBoatStartWindowExhaustionPropagatesThroughPoolClaimAndFill(t *testing.T
 	}
 	if strings.Contains(shown, "secret-sentinel") {
 		t.Errorf("withheld(fill err) leaked raw message: %q", shown)
+	}
+}
+
+func TestBoatFillDestroysMachineWhenCreateFailsAfterAllocation(t *testing.T) {
+	dir := t.TempDir()
+	invPath := filepath.Join(dir, "inventory.yaml")
+	if err := os.WriteFile(invPath, []byte("version: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inv, err := images.Load(invPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boatTraits := (&boat.Provider{}).Traits()
+	scripts, err := images.Render(inv, "lean", boatTraits.ManagedSystemBins...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := images.SnapshotName("lean", scripts.Fingerprint())
+	cfgPath := filepath.Join(dir, "config.yaml")
+	body := "repository: https://github.com/example/app\n" +
+		"ref: main\n" +
+		"provider: boat\n" +
+		"profile: lean\n" +
+		"state_dir: " + filepath.Join(dir, "state") + "\n" +
+		"providers:\n  boat:\n    ttl: 8h\n" +
+		"workspace_dirs:\n  boat: /home/user\n" +
+		"orca:\n  pool: { ready: 1 }\n" +
+		"profiles:\n  lean:\n    checkout: shallow\n    machine:\n      boat: { image: " + snapshot + ", size: large }\n" +
+		"inventory: ./inventory.yaml\n"
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Orca.Keys = nil
+
+	now := time.Date(2026, 12, 28, 1, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	var labels map[string]string
+	var exists bool
+	var deletes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/sandboxes":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "sandboxes": []any{}, "pageInfo": map[string]any{"hasMore": false, "nextCursor": ""}})
+		case r.Method == http.MethodPost && r.URL.Path == "/sandboxes":
+			var req struct {
+				Name   string            `json:"name"`
+				Labels map[string]string `json:"labels"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			labels = req.Labels
+			exists = true
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"sandbox": map[string]any{
+					"id":        "sb_alloc",
+					"name":      req.Name,
+					"state":     "provisioning",
+					"labels":    req.Labels,
+					"createdAt": now.Format(time.RFC3339),
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/sandboxes/sb_alloc":
+			mu.Lock()
+			alive, savedLabels := exists, labels
+			mu.Unlock()
+			if !alive {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "code": "not_found"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"sandbox": map[string]any{
+					"id":        "sb_alloc",
+					"name":      "pool-a",
+					"state":     "provisioning",
+					"labels":    savedLabels,
+					"createdAt": now.Format(time.RFC3339),
+				},
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/sandboxes/sb_alloc":
+			if got := r.Header.Get("X-Ascii-Confirm-Delete"); got != "sb_alloc" {
+				http.Error(w, "missing delete confirmation", http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			exists = false
+			mu.Unlock()
+			deletes.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	fillCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	provider, err := boat.New(boat.Config{TTL: boat.DefaultTTL, StateDir: filepath.Join(dir, "boat-state")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.Base = srv.URL
+	provider.Client = srv.Client()
+	provider.Token = func() (string, error) { return "boat_test", nil }
+	provider.Now = func() time.Time { return now }
+	provider.After = func(time.Duration) <-chan time.Time {
+		cancel()
+		return make(chan time.Time)
+	}
+
+	session, err := workspace.Open(cfg, provider, boat.Name, "lean", platform(provider.Traits()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.Log = slog.New(slog.DiscardHandler)
+	session.Stderr = io.Discard
+	session.Token = func(context.Context) (string, error) { return workspacetest.Token, nil }
+	nameSpares(t, "pool-a")
+
+	pool := openPool(session)
+	fill, err := pool.fill(fillCtx)
+	if err == nil || len(fill.Created) != 0 {
+		t.Fatalf("fill = %+v, %v; want failed fill with no created spares", fill, err)
+	}
+	if deletes.Load() != 1 {
+		t.Errorf("deletes = %d, want 1 destroy of sb_alloc", deletes.Load())
+	}
+	if _, getErr := provider.Get(t.Context(), "sb_alloc"); !errors.Is(getErr, providers.ErrNotFound) {
+		t.Errorf("Get(sb_alloc) = %v, want ErrNotFound", getErr)
+	}
+	if _, recErr := session.Recorded("pool-a"); !errors.Is(recErr, workspace.ErrNotRecorded) {
+		t.Errorf("pool-a Recorded = %v, want ErrNotRecorded after destroy", recErr)
+	}
+	member, loadErr := pool.load("pool-a")
+	if loadErr != nil || member == nil || member.State != memberFailed || member.Failure == nil {
+		t.Fatalf("pool-a = %+v, %v; want failed member with failure metadata", member, loadErr)
+	}
+	if member.Failure.Step != "machine.create" || member.Failure.Class != classCanceled {
+		t.Errorf("pool-a failure = %+v, want machine.create canceled", member.Failure)
 	}
 }
