@@ -29,6 +29,8 @@ type fakeDetacherProvider struct {
 	execs    int
 }
 
+var _ providers.Detacher = (*fakeDetacherProvider)(nil)
+
 type fakeDetachedProc struct {
 	cmd    []string
 	stdin  []byte
@@ -105,6 +107,46 @@ func (f *fakeDetacherProvider) Attach(ctx context.Context, id, pid string, offse
 		}
 	}
 	return p.code, nil
+}
+
+func (f *fakeDetacherProvider) Follow(ctx context.Context, id, pid string, offset int, onChunk func(providers.DetachedChunk) error) (providers.DetachedExit, error) {
+	f.mu.Lock()
+	f.events = append(f.events, "follow:"+id+":"+pid+":"+strconv.Itoa(offset))
+	p := f.procs[pid]
+	ch := f.attachCh
+	f.mu.Unlock()
+	if p == nil {
+		return providers.DetachedExit{}, providers.ErrNotFound
+	}
+	if p.block {
+		if ch != nil {
+			close(ch)
+		}
+		<-ctx.Done()
+		return providers.DetachedExit{}, ctx.Err()
+	}
+	if offset < len(p.output) && onChunk != nil {
+		if err := onChunk(providers.DetachedChunk{Data: string(p.output[offset:]), Offset: len(p.output)}); err != nil {
+			return providers.DetachedExit{}, err
+		}
+	}
+	code := p.code
+	return providers.DetachedExit{ExitCode: &code, Offset: max(offset, len(p.output))}, nil
+}
+
+func (f *fakeDetacherProvider) Status(_ context.Context, id, pid string) (providers.DetachedStatus, error) {
+	f.mu.Lock()
+	f.events = append(f.events, "status:"+id+":"+pid)
+	p := f.procs[pid]
+	f.mu.Unlock()
+	if p == nil {
+		return providers.DetachedStatus{}, providers.ErrNotFound
+	}
+	if p.block {
+		return providers.DetachedStatus{State: providers.DetachedRunning, Offset: len(p.output)}, nil
+	}
+	code := p.code
+	return providers.DetachedStatus{State: providers.DetachedExited, ExitCode: &code, Offset: len(p.output)}, nil
 }
 
 func (f *fakeDetacherProvider) Kill(_ context.Context, id, pid string) error {

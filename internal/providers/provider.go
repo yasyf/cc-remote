@@ -29,9 +29,38 @@ type Streamer interface {
 	Stream(ctx context.Context, id string, cmd []string, stdin io.Reader, stdout io.Writer) (Result, error)
 }
 
+type DetachedState string
+
+const (
+	DetachedRunning DetachedState = "running"
+	DetachedExited  DetachedState = "exited"
+	DetachedLost    DetachedState = "lost"
+)
+
+type DetachedChunk struct {
+	Data   string
+	Offset int
+}
+
+type DetachedExit struct {
+	ExitCode *int
+	Signal   string
+	Offset   int
+}
+
+type DetachedStatus struct {
+	State     DetachedState
+	ExitCode  *int
+	Signal    string
+	OOMKilled bool
+	Offset    int
+}
+
 type Detacher interface {
 	Detach(ctx context.Context, id string, cmd []string, stdin io.Reader) (string, error)
 	Attach(ctx context.Context, id, pid string, offset int, stdout io.Writer) (int, error)
+	Follow(ctx context.Context, id, pid string, offset int, onChunk func(DetachedChunk) error) (DetachedExit, error)
+	Status(ctx context.Context, id, pid string) (DetachedStatus, error)
 	Kill(ctx context.Context, id, pid string) error
 }
 
@@ -58,10 +87,11 @@ type Tunneler interface {
 }
 
 var (
-	ErrNotFound  = errors.New("machine not found")
-	ErrExists    = errors.New("machine already exists")
-	ErrAmbiguous = errors.New("the create failed after the machine came to exist")
-	ErrNoStorage = errors.New("the provider cannot reach the machine's storage, so nothing runs on it")
+	ErrNotFound     = errors.New("machine not found")
+	ErrExists       = errors.New("machine already exists")
+	ErrAmbiguous    = errors.New("the create failed after the machine came to exist")
+	ErrNoStorage    = errors.New("the provider cannot reach the machine's storage, so nothing runs on it")
+	ErrDetachedLost = errors.New("detached command lost")
 )
 
 type TailnetMode string

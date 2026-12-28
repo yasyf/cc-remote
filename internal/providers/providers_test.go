@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -190,6 +191,43 @@ func TestRecords(t *testing.T) {
 	}
 	if pid, ok, err := records.Step("alpha", "s1"); err != nil || ok || pid != "" {
 		t.Errorf("Step after RemoveStep = %q, %t, %v", pid, ok, err)
+	}
+}
+
+func TestRecordsConcurrentSaveStep(t *testing.T) {
+	records := providers.Records{Dir: filepath.Join(t.TempDir(), "machines")}
+	created := time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC)
+	if err := records.Save("alpha", map[string]string{"team": "a"}, created); err != nil {
+		t.Fatal(err)
+	}
+	const n = 20
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := range n {
+		wg.Go(func() {
+			errs <- records.SaveStep("alpha", "s"+strconv.Itoa(i), strconv.Itoa(100+i))
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("SaveStep = %v", err)
+		}
+	}
+	for i := range n {
+		step := "s" + strconv.Itoa(i)
+		want := strconv.Itoa(100 + i)
+		if pid, ok, err := records.Step("alpha", step); err != nil || !ok || pid != want {
+			t.Errorf("Step(%s) = %q, %t, %v; want %q, true", step, pid, ok, err, want)
+		}
+	}
+	if err := records.Remove("alpha"); err != nil {
+		t.Fatalf("Remove = %v", err)
+	}
+	entries, err := os.ReadDir(records.Dir)
+	if err != nil || len(entries) != 0 {
+		t.Errorf("records dir after Remove holds %v, %v; want empty", entries, err)
 	}
 }
 
