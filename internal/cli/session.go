@@ -14,6 +14,7 @@ import (
 	"github.com/yasyf/cc-remote/internal/config"
 	"github.com/yasyf/cc-remote/internal/frontends/orca"
 	"github.com/yasyf/cc-remote/internal/providers"
+	"github.com/yasyf/cc-remote/internal/providers/boat"
 	"github.com/yasyf/cc-remote/internal/providers/registry"
 	"github.com/yasyf/cc-remote/internal/state"
 	"github.com/yasyf/cc-remote/internal/tailnet"
@@ -225,13 +226,16 @@ func newResumeCmd() *cobra.Command {
 	var flags selection
 	var connection string
 	cmd := &cobra.Command{
-		Use:   "resume [name]",
-		Short: "Wake a workspace, refresh it, and print its connection",
+		Use:   "resume [name|machine]",
+		Short: "Wake a workspace or resume a Boat machine and print its connection or state",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name, err := orcaTarget(cmd, args, connection)
 			if err != nil {
 				return err
+			}
+			if connection == "" && boat.IsSandboxID(name) {
+				return resumeMachine(cmd.Context(), flags, name, cmd.OutOrStdout())
 			}
 			session, err := flags.open()
 			if err != nil {
@@ -264,17 +268,22 @@ func newSuspendCmd() *cobra.Command {
 	var flags selection
 	var connection string
 	cmd := &cobra.Command{
-		Use:   "suspend [name]",
-		Short: "Stop a workspace's compute; storage and its tailnet node stay",
-		Long: `suspend stops a namespace workspace's instance; its storage and tailnet node stay until resume
-starts it again. Sprites has no stop verb, so suspend stops every service on a sprite and waits up to
-two minutes for it to pause, which it does once no session, request, or connection holds it; an open
-cc-remote orca forward holds it, so cc-remote orca stop closes that forward first.`,
+		Use:   "suspend [name|machine]",
+		Short: "Stop a workspace's compute or suspend a Boat machine",
+		Long: `suspend stops a workspace's compute while keeping its storage and tailnet node until resume
+starts it again. Given a Boat sandbox id (bx_...), suspend stops and snapshots the machine directly
+through the Boat API and prints one JSON line with the machine id and state. Sprites has no stop verb,
+so suspend stops every service on a sprite and waits up to two minutes for it to pause, which it does
+once no session, request, or connection holds it; an open cc-remote orca forward holds it, so
+cc-remote orca stop closes that forward first.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name, err := orcaTarget(cmd, args, connection)
 			if err != nil {
 				return err
+			}
+			if connection == "" && boat.IsSandboxID(name) {
+				return suspendMachine(cmd.Context(), flags, name, cmd.OutOrStdout())
 			}
 			session, err := flags.open()
 			if err != nil {
@@ -286,6 +295,69 @@ cc-remote orca forward holds it, so cc-remote orca stop closes that forward firs
 	flags.bind(cmd)
 	bindConnection(cmd, &connection)
 	return cmd
+}
+
+type machineState struct {
+	Machine string          `json:"machine"`
+	State   providers.State `json:"state"`
+}
+
+func openBoatMachineProvider(flags selection, verb string) (*boat.Provider, error) {
+	cfg, err := flags.load()
+	if err != nil {
+		return nil, err
+	}
+	kind := cmp.Or(flags.provider, cfg.Provider)
+	if kind != boat.Name {
+		return nil, fmt.Errorf("%s <machine> is only supported on the %s provider, not %s", verb, boat.Name, kind)
+	}
+	provider, err := openProvider(cfg, kind)
+	if err != nil {
+		return nil, err
+	}
+	boatProvider, ok := provider.(*boat.Provider)
+	if !ok {
+		return nil, fmt.Errorf("%s <machine> is only supported on the %s provider", verb, boat.Name)
+	}
+	return boatProvider, nil
+}
+
+func suspendMachine(ctx context.Context, flags selection, machine string, out io.Writer) error {
+	provider, err := openBoatMachineProvider(flags, "suspend")
+	if err != nil {
+		return err
+	}
+	return runSuspendMachine(ctx, provider, machine, out)
+}
+
+func resumeMachine(ctx context.Context, flags selection, machine string, out io.Writer) error {
+	provider, err := openBoatMachineProvider(flags, "resume")
+	if err != nil {
+		return err
+	}
+	return runResumeMachine(ctx, provider, machine, out)
+}
+
+func runSuspendMachine(ctx context.Context, provider providers.Provider, machine string, out io.Writer) error {
+	if err := provider.Suspend(ctx, machine); err != nil {
+		return err
+	}
+	got, err := provider.Get(ctx, machine)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(machineState{Machine: got.ID, State: got.State})
+}
+
+func runResumeMachine(ctx context.Context, provider providers.Provider, machine string, out io.Writer) error {
+	if err := provider.Wake(ctx, machine); err != nil {
+		return err
+	}
+	got, err := provider.Get(ctx, machine)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(machineState{Machine: got.ID, State: got.State})
 }
 
 func newDestroyCmd(runner orca.Runner) *cobra.Command {
