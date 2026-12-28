@@ -50,8 +50,12 @@ var (
 	_ providers.Tunneler = (*Provider)(nil)
 	_ providers.Hydrator = (*Provider)(nil)
 
+	ErrSnapshotExpired = errors.New("sandbox snapshot expired or deleted")
+	ErrNoSnapshot      = errors.New("sandbox has no snapshot to resume")
+
 	validSizes   = []string{"small", "default", "large", "xlarge"}
 	snapshotName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	sandboxID    = regexp.MustCompile(`^bx_[a-z0-9]+$`)
 )
 
 type Config struct {
@@ -137,24 +141,46 @@ func (e *transportError) Error() string {
 
 func (e *transportError) Unwrap() error { return e.err }
 
+type stopOperation struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	Error  string `json:"error"`
+}
+
 type sandboxRecord struct {
-	ID           string            `json:"id"`
-	Name         string            `json:"name"`
-	State        string            `json:"state"`
-	Error        string            `json:"error"`
-	Labels       map[string]string `json:"labels"`
-	Hydrated     bool              `json:"hydrated"`
-	Type         string            `json:"type"`
-	IP           string            `json:"ip"`
-	SSHEndpoint  string            `json:"sshEndpoint"`
-	CreatedAt    time.Time         `json:"createdAt"`
-	UpdatedAt    time.Time         `json:"updatedAt"`
-	ArchiveAfter time.Time         `json:"archiveAfter"`
-	TTLSeconds   int               `json:"ttlSeconds"`
+	ID                string            `json:"id"`
+	Name              string            `json:"name"`
+	State             string            `json:"state"`
+	Error             string            `json:"error"`
+	Labels            map[string]string `json:"labels"`
+	Hydrated          bool              `json:"hydrated"`
+	Type              string            `json:"type"`
+	IP                string            `json:"ip"`
+	SSHEndpoint       string            `json:"sshEndpoint"`
+	CreatedAt         time.Time         `json:"createdAt"`
+	UpdatedAt         time.Time         `json:"updatedAt"`
+	ArchiveAfter      time.Time         `json:"archiveAfter"`
+	DataExpiredAt     time.Time         `json:"dataExpiredAt"`
+	TTLSeconds        int               `json:"ttlSeconds"`
+	Snapshots         *bool             `json:"snapshots"`
+	SnapshotAvailable *bool             `json:"snapshotAvailable"`
+	Stop              *stopOperation    `json:"stop"`
 }
 
 type sandboxResponse struct {
 	Sandbox sandboxRecord `json:"sandbox"`
+}
+
+type sandboxActionResponse struct {
+	Operation *stopOperation `json:"operation"`
+}
+
+type stopSandboxRequest struct {
+	RequireDiskRetention bool `json:"requireDiskRetention,omitempty"`
+}
+
+type resumeSandboxRequest struct {
+	TTLSeconds *int `json:"ttlSeconds,omitempty"`
 }
 
 type sandboxesResponse struct {
@@ -234,6 +260,10 @@ func New(cfg Config) (*Provider, error) {
 		Now:    time.Now,
 		After:  time.After,
 	}, nil
+}
+
+func IsSandboxID(id string) bool {
+	return sandboxID.MatchString(id)
 }
 
 func (p *Provider) TTL() time.Duration { return p.Config.TTL }
@@ -479,18 +509,33 @@ func (p *Provider) Wake(ctx context.Context, id string) error {
 		return nil
 	}
 	if box.State == "archiving" {
-		if err := p.waitArchived(ctx, id); err != nil {
+		stopID := ""
+		if box.Stop != nil {
+			stopID = box.Stop.ID
+		}
+		box, err = p.waitArchived(ctx, id, stopID)
+		if err != nil {
 			return err
 		}
-		box.State = "archived"
 	}
 	switch box.State {
 	case "archived":
-		if err := p.doJSON(ctx, http.MethodPost, "/sandboxes/"+url.PathEscape(id)+"/resume", nil, nil, nil); err != nil {
-			return fmt.Errorf("resume boat sandbox %s: %w", id, err)
+		if err := checkResumable(id, box); err != nil {
+			return err
+		}
+		var req any
+		if p.Config.TTL > 0 {
+			seconds := int(p.Config.TTL.Seconds())
+			req = resumeSandboxRequest{TTLSeconds: &seconds}
+		}
+		if err := p.doJSON(ctx, http.MethodPost, "/sandboxes/"+url.PathEscape(id)+"/resume", nil, req, nil); err != nil {
+			return mapResumeError(id, err)
 		}
 	case "init", "provisioning", "provisioned", "cloning":
 	default:
+		if box.Error != "" {
+			return fmt.Errorf("boat sandbox %s is %s, which wake does not resume: %s", id, box.State, box.Error)
+		}
 		return fmt.Errorf("boat sandbox %s is %s, which wake does not resume", id, box.State)
 	}
 	_, err = p.waitReady(ctx, id)
@@ -502,18 +547,77 @@ func (p *Provider) Suspend(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if box.State == "archived" {
+	switch box.State {
+	case "archived":
 		return nil
+	case "error", "cancelled":
+		if box.Error != "" {
+			return fmt.Errorf("boat sandbox %s is %s, which suspend does not snapshot: %s", id, box.State, box.Error)
+		}
+		return fmt.Errorf("boat sandbox %s is %s, which suspend does not snapshot", id, box.State)
+	case "archiving":
+		stopID := ""
+		if box.Stop != nil {
+			stopID = box.Stop.ID
+		}
+		_, err = p.waitArchived(ctx, id, stopID)
+		return err
 	}
-	if box.State != "archiving" {
-		if err := p.waitBoxHydrated(ctx, id, box); err != nil {
+	if err := p.waitBoxHydrated(ctx, id, box); err != nil {
+		return err
+	}
+	var out sandboxActionResponse
+	if err := p.doJSON(ctx, http.MethodPost, "/sandboxes/"+url.PathEscape(id)+"/stop", nil, stopSandboxRequest{RequireDiskRetention: true}, &out); err != nil {
+		return mapSandboxNotFound(id, "stop", err)
+	}
+	stopID := ""
+	if out.Operation != nil {
+		if err := stopOperationError(id, out.Operation); err != nil {
 			return err
 		}
-		if err := p.doJSON(ctx, http.MethodPost, "/sandboxes/"+url.PathEscape(id)+"/stop", nil, nil, nil); err != nil {
-			return fmt.Errorf("stop boat sandbox %s: %w", id, err)
+		stopID = out.Operation.ID
+	}
+	_, err = p.waitArchived(ctx, id, stopID)
+	return err
+}
+
+func checkResumable(id string, box sandboxRecord) error {
+	if !box.DataExpiredAt.IsZero() {
+		return fmt.Errorf("resume boat sandbox %s: %w (expired %s)", id, ErrSnapshotExpired, box.DataExpiredAt.UTC().Format(time.RFC3339))
+	}
+	if box.Snapshots != nil && !*box.Snapshots {
+		return fmt.Errorf("resume boat sandbox %s: %w (snapshots are disabled)", id, ErrNoSnapshot)
+	}
+	if box.SnapshotAvailable != nil && !*box.SnapshotAvailable {
+		return fmt.Errorf("resume boat sandbox %s: %w", id, ErrNoSnapshot)
+	}
+	return nil
+}
+
+func mapResumeError(id string, err error) error {
+	var status *StatusError
+	if errors.As(err, &status) {
+		switch {
+		case status.Status == http.StatusNotFound:
+			return fmt.Errorf("boat sandbox %s: %w", id, providers.ErrNotFound)
+		case status.Status == http.StatusConflict && status.Code == "snapshot_data_expired":
+			return fmt.Errorf("resume boat sandbox %s: %w: %w", id, ErrSnapshotExpired, status)
+		case status.Status == http.StatusConflict && status.Code == "no_snapshot":
+			return fmt.Errorf("resume boat sandbox %s: %w: %w", id, ErrNoSnapshot, status)
 		}
 	}
-	return p.waitArchived(ctx, id)
+	return fmt.Errorf("resume boat sandbox %s: %w", id, err)
+}
+
+func stopOperationError(id string, op *stopOperation) error {
+	switch op.Status {
+	case "failed":
+		return fmt.Errorf("stop boat sandbox %s failed: %s", id, cmp.Or(op.Error, "snapshot save failed"))
+	case "superseded":
+		return fmt.Errorf("stop boat sandbox %s was superseded by a resume", id)
+	default:
+		return nil
+	}
 }
 
 func (p *Provider) Extend(ctx context.Context, id string, by time.Duration) (time.Time, error) {
@@ -569,20 +673,25 @@ func (p *Provider) waitReady(ctx context.Context, id string) (sandboxRecord, err
 	}
 }
 
-func (p *Provider) waitArchived(ctx context.Context, id string) error {
+func (p *Provider) waitArchived(ctx context.Context, id, stopID string) (sandboxRecord, error) {
 	for {
 		box, err := p.getSandbox(ctx, id)
 		if err != nil {
-			return err
+			return sandboxRecord{}, err
 		}
 		if box.State == "archived" {
-			return nil
+			return box, nil
+		}
+		if box.Stop != nil && (stopID == "" || box.Stop.ID == stopID) {
+			if err := stopOperationError(id, box.Stop); err != nil {
+				return sandboxRecord{}, err
+			}
 		}
 		if box.State == "error" || box.State == "cancelled" {
-			return fmt.Errorf("boat sandbox %s entered state %s while stopping: %s", id, box.State, box.Error)
+			return sandboxRecord{}, fmt.Errorf("boat sandbox %s entered state %s while stopping: %s", id, box.State, box.Error)
 		}
 		if err := p.sleep(ctx, pollInterval); err != nil {
-			return err
+			return sandboxRecord{}, err
 		}
 	}
 }

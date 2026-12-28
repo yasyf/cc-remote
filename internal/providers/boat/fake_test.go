@@ -32,23 +32,43 @@ import (
 	"github.com/yasyf/cc-remote/internal/providers/providertest"
 )
 
+type fakeStopOp struct {
+	id     string
+	status string
+	errMsg string
+}
+
+type fakeAPIError struct {
+	status  int
+	code    string
+	message string
+}
+
 type fakeSandbox struct {
-	id           string
-	name         string
-	state        string
-	readyState   string
-	readyPolls   int
-	hydrated     bool
-	hydratePolls int
-	boxType      string
-	labels       map[string]string
-	createdAt    time.Time
-	archiveAfter time.Time
-	hostSigner   ssh.Signer
-	hostKey      string
-	sshAddr      string
-	authorized   map[string]bool
-	errMsg       string
+	id                string
+	name              string
+	state             string
+	readyState        string
+	readyPolls        int
+	hydrated          bool
+	hydratePolls      int
+	boxType           string
+	labels            map[string]string
+	createdAt         time.Time
+	archiveAfter      time.Time
+	dataExpiredAt     time.Time
+	snapshots         *bool
+	snapshotAvailable *bool
+	stopOp            *fakeStopOp
+	stopPolls         int
+	stopFinalStatus   string
+	stopFinalError    string
+	stopFinalState    string
+	hostSigner        ssh.Signer
+	hostKey           string
+	sshAddr           string
+	authorized        map[string]bool
+	errMsg            string
 }
 
 type fakeDetached struct {
@@ -112,6 +132,10 @@ type fakeServer struct {
 	uploadBytes       []int
 	uploadAuthHeaders []string
 	commandReqs       []map[string]any
+	stopReqs          []map[string]any
+	resumeReqs        []map[string]any
+	stopErr           *fakeAPIError
+	resumeErr         *fakeAPIError
 	killedPIDs        []int
 	attachScript      func(w http.ResponseWriter, r *http.Request, id string, pid, stdoutOff, stderrOff int) bool
 }
@@ -273,6 +297,25 @@ func (f *fakeServer) sandboxJSON(box *fakeSandbox) map[string]any {
 	if box.errMsg != "" {
 		out["error"] = box.errMsg
 	}
+	if !box.dataExpiredAt.IsZero() {
+		out["dataExpiredAt"] = box.dataExpiredAt
+	}
+	if box.snapshots != nil {
+		out["snapshots"] = *box.snapshots
+	}
+	if box.snapshotAvailable != nil {
+		out["snapshotAvailable"] = *box.snapshotAvailable
+	}
+	if box.stopOp != nil {
+		stop := map[string]any{
+			"id":     box.stopOp.id,
+			"status": box.stopOp.status,
+		}
+		if box.stopOp.errMsg != "" {
+			stop["error"] = box.stopOp.errMsg
+		}
+		out["stop"] = stop
+	}
 	return out
 }
 
@@ -309,9 +352,9 @@ func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 	case len(parts) == 2 && parts[0] == "sandboxes" && r.Method == http.MethodDelete:
 		f.handleDeleteSandbox(w, r, parts[1])
 	case len(parts) == 3 && parts[0] == "sandboxes" && parts[2] == "stop" && r.Method == http.MethodPost:
-		f.handleStopSandbox(w, parts[1])
+		f.handleStopSandbox(w, r, parts[1])
 	case len(parts) == 3 && parts[0] == "sandboxes" && parts[2] == "resume" && r.Method == http.MethodPost:
-		f.handleResumeSandbox(w, parts[1])
+		f.handleResumeSandbox(w, r, parts[1])
 	case len(parts) == 3 && parts[0] == "sandboxes" && parts[2] == "sshkey" && r.Method == http.MethodPost:
 		f.handleSSHKey(w, r, parts[1])
 	case len(parts) == 4 && parts[0] == "sandboxes" && parts[2] == "files" && parts[3] == "upload-url" && r.Method == http.MethodPost:
@@ -469,6 +512,19 @@ func (f *fakeServer) handleGetSandbox(w http.ResponseWriter, id string) {
 		return
 	}
 	switch {
+	case box.stopPolls > 0 && box.state == "archiving":
+		box.stopPolls--
+		if box.stopPolls == 0 {
+			if box.stopOp != nil && box.stopFinalStatus != "" {
+				box.stopOp.status = box.stopFinalStatus
+				box.stopOp.errMsg = box.stopFinalError
+			}
+			if box.stopFinalState != "" {
+				box.state = box.stopFinalState
+			} else if box.stopFinalStatus == "" || box.stopFinalStatus == "completed" {
+				box.state = "archived"
+			}
+		}
 	case box.readyPolls > 0:
 		box.readyPolls--
 		if box.readyPolls == 0 {
@@ -538,27 +594,92 @@ func (f *fakeServer) handleDeleteSandbox(w http.ResponseWriter, r *http.Request,
 	})
 }
 
-func (f *fakeServer) handleStopSandbox(w http.ResponseWriter, id string) {
+func decodeOptionalJSON(r *http.Request) (map[string]any, error) {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, nil
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+func (f *fakeServer) handleStopSandbox(w http.ResponseWriter, r *http.Request, id string) {
+	req, err := decodeOptionalJSON(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
+		return
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.stopReqs = append(f.stopReqs, req)
+	if f.stopErr != nil {
+		writeErr(w, f.stopErr.status, f.stopErr.code, f.stopErr.message)
+		return
+	}
 	box, ok := f.sandboxes[id]
 	if !ok {
 		writeErr(w, http.StatusNotFound, "not_found", "missing sandbox")
 		return
 	}
 	f.stopHydrated = append(f.stopHydrated, box.hydrated)
+	if box.stopPolls > 0 {
+		box.state = "archiving"
+		if box.stopOp == nil {
+			box.stopOp = &fakeStopOp{id: "stop_" + id, status: "running"}
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"ok":        true,
+			"status":    "archiving",
+			"operation": map[string]any{"id": box.stopOp.id, "status": box.stopOp.status},
+			"sandbox":   f.sandboxJSON(box),
+		})
+		return
+	}
+	if box.stopOp != nil && (box.stopOp.status == "failed" || box.stopOp.status == "superseded") {
+		op := map[string]any{"id": box.stopOp.id, "status": box.stopOp.status}
+		if box.stopOp.errMsg != "" {
+			op["error"] = box.stopOp.errMsg
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"ok":        true,
+			"status":    box.state,
+			"operation": op,
+			"sandbox":   f.sandboxJSON(box),
+		})
+		return
+	}
 	box.state = "archived"
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "sandbox": f.sandboxJSON(box)})
 }
 
-func (f *fakeServer) handleResumeSandbox(w http.ResponseWriter, id string) {
+func (f *fakeServer) handleResumeSandbox(w http.ResponseWriter, r *http.Request, id string) {
+	req, err := decodeOptionalJSON(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
+		return
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.resumeReqs = append(f.resumeReqs, req)
+	if f.resumeErr != nil {
+		writeErr(w, f.resumeErr.status, f.resumeErr.code, f.resumeErr.message)
+		return
+	}
 	box, ok := f.sandboxes[id]
 	if !ok {
 		writeErr(w, http.StatusNotFound, "not_found", "missing sandbox")
 		return
 	}
+	if rawTTL, ok := req["ttlSeconds"].(float64); ok && rawTTL > 0 {
+		box.archiveAfter = f.now.Add(time.Duration(int(rawTTL)) * time.Second)
+	}
+	box.stopOp = nil
 	signer, hostKey := newHostKey()
 	box.hostSigner = signer
 	box.hostKey = hostKey
@@ -1953,4 +2074,384 @@ func TestDestroyEndsOnceBoatAcceptsTheDeleteEvenWhileItsErasureIsBlocked(t *test
 	if _, err := p.Get(t.Context(), machine.ID); !errors.Is(err, providers.ErrNotFound) {
 		t.Fatalf("Get(%s) after Destroy = %v, want ErrNotFound", machine.ID, err)
 	}
+}
+
+func TestSuspendAndWakeAutoStoppedBoxRestoresTTLAndRequestsDiskRetention(t *testing.T) {
+	f := newFakeServer(t)
+	p, _ := f.provider(t)
+
+	machine, err := p.Create(t.Context(), providers.Spec{
+		Name:  "auto-stop-box",
+		Image: "cc-remote-lean-0123456789abcdef",
+		Size:  "large",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Suspend(t.Context(), machine.ID); err != nil {
+		t.Fatalf("Suspend = %v", err)
+	}
+	got, err := p.Get(t.Context(), machine.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != providers.StateSuspended {
+		t.Fatalf("state after Suspend = %q, want %q", got.State, providers.StateSuspended)
+	}
+
+	if err := p.Suspend(t.Context(), machine.ID); err != nil {
+		t.Fatalf("idempotent Suspend = %v", err)
+	}
+	f.mu.Lock()
+	stopReqs := slices.Clone(f.stopReqs)
+	f.mu.Unlock()
+	if len(stopReqs) != 1 {
+		t.Fatalf("stop request count = %d, want 1", len(stopReqs))
+	}
+	if req, _ := stopReqs[0]["requireDiskRetention"].(bool); !req {
+		t.Errorf("stop request = %v, want requireDiskRetention=true", stopReqs[0])
+	}
+
+	if err := p.Wake(t.Context(), machine.ID); err != nil {
+		t.Fatalf("Wake after Suspend = %v", err)
+	}
+	shortDeadline, err := p.Extend(t.Context(), machine.ID, 15*time.Minute)
+	if err != nil {
+		t.Fatalf("Extend(15m) = %v", err)
+	}
+	wantShort := f.now.Add(15 * time.Minute)
+	if !shortDeadline.Equal(wantShort) {
+		t.Fatalf("short deadline = %s, want %s", shortDeadline, wantShort)
+	}
+
+	snapAvail := true
+	f.mu.Lock()
+	box := f.sandboxes[machine.ID]
+	box.state = "archived"
+	box.hydrated = false
+	box.snapshotAvailable = &snapAvail
+	f.mu.Unlock()
+
+	if err := p.Wake(t.Context(), machine.ID); err != nil {
+		t.Fatalf("Wake after auto-stop = %v", err)
+	}
+	resumed, err := p.Get(t.Context(), machine.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.State != providers.StateRunning {
+		t.Fatalf("state after Wake = %q, want %q", resumed.State, providers.StateRunning)
+	}
+	if !resumed.Deadline.Equal(f.now.Add(boat.DefaultTTL)) {
+		t.Errorf("deadline after Wake = %s, want restored %s", resumed.Deadline, f.now.Add(boat.DefaultTTL))
+	}
+	f.mu.Lock()
+	resumeReqs := slices.Clone(f.resumeReqs)
+	f.mu.Unlock()
+	if len(resumeReqs) != 2 {
+		t.Fatalf("resume request count = %d, want 2", len(resumeReqs))
+	}
+	if gotTTL, _ := resumeReqs[1]["ttlSeconds"].(float64); int(gotTTL) != int(boat.DefaultTTL.Seconds()) {
+		t.Errorf("resume request = %v, want ttlSeconds=%d", resumeReqs[1], int(boat.DefaultTTL.Seconds()))
+	}
+}
+
+func TestWakeFailsClearlyWhenSnapshotGoneOrUnresumable(t *testing.T) {
+	falseVal := false
+	expiredAt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name            string
+		box             *fakeSandbox
+		resumeErr       *fakeAPIError
+		wantIs          error
+		wantStatusCode  string
+		wantSubstr      string
+		wantResumeCalls int
+	}{
+		{
+			name:            "missing sandbox",
+			wantIs:          providers.ErrNotFound,
+			wantSubstr:      "machine not found",
+			wantResumeCalls: 0,
+		},
+		{
+			name: "dataExpiredAt set on archived record",
+			box: &fakeSandbox{
+				id:            "bx_exp12345",
+				state:         "archived",
+				dataExpiredAt: expiredAt,
+			},
+			wantIs:          boat.ErrSnapshotExpired,
+			wantSubstr:      "2026-12-01T00:00:00Z",
+			wantResumeCalls: 0,
+		},
+		{
+			name: "snapshots disabled on archived record",
+			box: &fakeSandbox{
+				id:        "bx_nosnap01",
+				state:     "archived",
+				snapshots: &falseVal,
+			},
+			wantIs:          boat.ErrNoSnapshot,
+			wantSubstr:      "snapshots are disabled",
+			wantResumeCalls: 0,
+		},
+		{
+			name: "snapshotAvailable false on archived record",
+			box: &fakeSandbox{
+				id:                "bx_nosnap02",
+				state:             "archived",
+				snapshotAvailable: &falseVal,
+			},
+			wantIs:          boat.ErrNoSnapshot,
+			wantSubstr:      "no snapshot",
+			wantResumeCalls: 0,
+		},
+		{
+			name: "409 snapshot_data_expired from resume",
+			box: &fakeSandbox{
+				id:    "bx_exp40900",
+				state: "archived",
+			},
+			resumeErr: &fakeAPIError{
+				status:  http.StatusConflict,
+				code:    "snapshot_data_expired",
+				message: "snapshot data expired after 14 days",
+			},
+			wantIs:          boat.ErrSnapshotExpired,
+			wantStatusCode:  "snapshot_data_expired",
+			wantSubstr:      "snapshot_data_expired",
+			wantResumeCalls: 1,
+		},
+		{
+			name: "409 no_snapshot from resume",
+			box: &fakeSandbox{
+				id:    "bx_nos40900",
+				state: "archived",
+			},
+			resumeErr: &fakeAPIError{
+				status:  http.StatusConflict,
+				code:    "no_snapshot",
+				message: "sandbox has no snapshot",
+			},
+			wantIs:          boat.ErrNoSnapshot,
+			wantStatusCode:  "no_snapshot",
+			wantSubstr:      "no_snapshot",
+			wantResumeCalls: 1,
+		},
+		{
+			name: "404 from resume",
+			box: &fakeSandbox{
+				id:    "bx_gone4040",
+				state: "archived",
+			},
+			resumeErr: &fakeAPIError{
+				status:  http.StatusNotFound,
+				code:    "not_found",
+				message: "missing sandbox",
+			},
+			wantIs:          providers.ErrNotFound,
+			wantSubstr:      "machine not found",
+			wantResumeCalls: 1,
+		},
+		{
+			name: "cancelled sandbox",
+			box: &fakeSandbox{
+				id:     "bx_cancel01",
+				state:  "cancelled",
+				errMsg: "provisioning aborted",
+			},
+			wantSubstr:      "cancelled",
+			wantResumeCalls: 0,
+		},
+		{
+			name: "error sandbox",
+			box: &fakeSandbox{
+				id:     "bx_error001",
+				state:  "error",
+				errMsg: "disk corruption",
+			},
+			wantSubstr:      "disk corruption",
+			wantResumeCalls: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFakeServer(t)
+			p, _ := f.provider(t)
+			id := "bx_missing1"
+			f.mu.Lock()
+			f.resumeErr = tt.resumeErr
+			if tt.box != nil {
+				id = tt.box.id
+				f.sandboxes[id] = tt.box
+			}
+			f.mu.Unlock()
+
+			err := p.Wake(t.Context(), id)
+			if err == nil {
+				t.Fatalf("Wake(%s) = nil, want error", id)
+			}
+			if tt.wantIs != nil && !errors.Is(err, tt.wantIs) {
+				t.Errorf("Wake(%s) = %v, want %v", id, err, tt.wantIs)
+			}
+			if tt.wantStatusCode != "" {
+				var statusErr *boat.StatusError
+				if !errors.As(err, &statusErr) || statusErr.Code != tt.wantStatusCode {
+					t.Errorf("Wake(%s) StatusError = %v, want code %q", id, statusErr, tt.wantStatusCode)
+				}
+			}
+			if !strings.Contains(err.Error(), tt.wantSubstr) {
+				t.Errorf("Wake(%s) = %v, want substring %q", id, err, tt.wantSubstr)
+			}
+			f.mu.Lock()
+			gotCalls := len(f.resumeReqs)
+			f.mu.Unlock()
+			if gotCalls != tt.wantResumeCalls {
+				t.Errorf("resume requests = %d, want %d", gotCalls, tt.wantResumeCalls)
+			}
+		})
+	}
+}
+
+func TestSuspendAndWakeArchivingStopOperations(t *testing.T) {
+	t.Run("async stop polls until archived", func(t *testing.T) {
+		f := newFakeServer(t)
+		p, _ := f.provider(t)
+		f.mu.Lock()
+		f.sandboxes["bx_async001"] = &fakeSandbox{
+			id:              "bx_async001",
+			state:           "ready",
+			hydrated:        true,
+			stopPolls:       2,
+			stopFinalStatus: "completed",
+		}
+		f.mu.Unlock()
+
+		if err := p.Suspend(t.Context(), "bx_async001"); err != nil {
+			t.Fatalf("Suspend(async) = %v", err)
+		}
+		got, err := p.Get(t.Context(), "bx_async001")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.State != providers.StateSuspended {
+			t.Errorf("state = %q, want %q", got.State, providers.StateSuspended)
+		}
+	})
+
+	t.Run("failed stop surfaces error immediately", func(t *testing.T) {
+		f := newFakeServer(t)
+		p, _ := f.provider(t)
+		f.mu.Lock()
+		f.sandboxes["bx_fail0001"] = &fakeSandbox{
+			id:              "bx_fail0001",
+			state:           "ready",
+			hydrated:        true,
+			stopPolls:       2,
+			stopFinalStatus: "failed",
+			stopFinalError:  "disk flush failed",
+			stopFinalState:  "ready",
+		}
+		f.mu.Unlock()
+
+		err := p.Suspend(t.Context(), "bx_fail0001")
+		if err == nil || !strings.Contains(err.Error(), "disk flush failed") {
+			t.Fatalf("Suspend(failed) = %v, want disk flush failed", err)
+		}
+	})
+
+	t.Run("superseded stop surfaces error", func(t *testing.T) {
+		f := newFakeServer(t)
+		p, _ := f.provider(t)
+		f.mu.Lock()
+		f.sandboxes["bx_super001"] = &fakeSandbox{
+			id:              "bx_super001",
+			state:           "ready",
+			hydrated:        true,
+			stopPolls:       1,
+			stopFinalStatus: "superseded",
+			stopFinalState:  "ready",
+		}
+		f.mu.Unlock()
+
+		err := p.Suspend(t.Context(), "bx_super001")
+		if err == nil || !strings.Contains(err.Error(), "superseded") {
+			t.Fatalf("Suspend(superseded) = %v, want superseded", err)
+		}
+	})
+
+	t.Run("suspend refuses error and cancelled sandboxes", func(t *testing.T) {
+		f := newFakeServer(t)
+		p, _ := f.provider(t)
+		f.mu.Lock()
+		f.sandboxes["bx_errbox01"] = &fakeSandbox{id: "bx_errbox01", state: "error", errMsg: "boot failed"}
+		f.sandboxes["bx_canbox01"] = &fakeSandbox{id: "bx_canbox01", state: "cancelled"}
+		f.mu.Unlock()
+
+		if err := p.Suspend(t.Context(), "bx_errbox01"); err == nil || !strings.Contains(err.Error(), "boot failed") {
+			t.Fatalf("Suspend(error) = %v, want boot failed", err)
+		}
+		if err := p.Suspend(t.Context(), "bx_canbox01"); err == nil || !strings.Contains(err.Error(), "cancelled") {
+			t.Fatalf("Suspend(cancelled) = %v, want cancelled", err)
+		}
+		f.mu.Lock()
+		gotStops := len(f.stopReqs)
+		f.mu.Unlock()
+		if gotStops != 0 {
+			t.Errorf("stop requests = %d, want 0", gotStops)
+		}
+	})
+
+	t.Run("stop api 409 error is surfaced", func(t *testing.T) {
+		f := newFakeServer(t)
+		p, _ := f.provider(t)
+		f.mu.Lock()
+		f.sandboxes["bx_noret001"] = &fakeSandbox{id: "bx_noret001", state: "ready", hydrated: true}
+		f.stopErr = &fakeAPIError{
+			status:  http.StatusConflict,
+			code:    "disk_retention_unavailable",
+			message: "snapshots are disabled for this sandbox",
+		}
+		f.mu.Unlock()
+
+		err := p.Suspend(t.Context(), "bx_noret001")
+		if err == nil || !strings.Contains(err.Error(), "disk_retention_unavailable") {
+			t.Fatalf("Suspend(409) = %v, want disk_retention_unavailable", err)
+		}
+	})
+
+	t.Run("wake waits for archiving stop then resumes", func(t *testing.T) {
+		f := newFakeServer(t)
+		p, _ := f.provider(t)
+		f.mu.Lock()
+		f.sandboxes["bx_arch0001"] = &fakeSandbox{
+			id:              "bx_arch0001",
+			state:           "archiving",
+			stopOp:          &fakeStopOp{id: "stop_arch", status: "running"},
+			stopPolls:       2,
+			stopFinalStatus: "completed",
+		}
+		f.mu.Unlock()
+
+		if err := p.Wake(t.Context(), "bx_arch0001"); err != nil {
+			t.Fatalf("Wake(archiving) = %v", err)
+		}
+		got, err := p.Get(t.Context(), "bx_arch0001")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.State != providers.StateRunning {
+			t.Errorf("state = %q, want %q", got.State, providers.StateRunning)
+		}
+		f.mu.Lock()
+		gotResumes := len(f.resumeReqs)
+		f.mu.Unlock()
+		if gotResumes != 1 {
+			t.Errorf("resume requests = %d, want 1", gotResumes)
+		}
+	})
 }
