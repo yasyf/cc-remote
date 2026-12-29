@@ -167,7 +167,7 @@ func newBoatAnnounceSession(t *testing.T, fake *boatAnnounceFake) (*workspace.Se
 	}
 	snapshot := images.SnapshotName("lean", scripts.Fingerprint())
 	secret := "sk-ant-announce-sentinel"
-	keyScript := filepath.Join(dir, "anthropic")
+	keyScript := filepath.Join(dir, "key")
 	if err := os.WriteFile(keyScript, []byte("#!/bin/sh\nprintf '"+secret+"\\n'\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func newBoatAnnounceSession(t *testing.T, fake *boatAnnounceFake) (*workspace.Se
 		"state_dir: " + filepath.Join(dir, "state") + "\n" +
 		"providers:\n  boat:\n    ttl: 24h\n" +
 		"workspace_dirs:\n  boat: /home/user\n" +
-		"orca:\n  pool: { ready: 1 }\n  keys:\n    anthropic: [" + keyScript + "]\n" +
+		"orca:\n  pool: { ready: 1 }\n  keys:\n    anthropic: [" + keyScript + "]\n    openai: [" + keyScript + "]\n" +
 		"profiles:\n  lean:\n    checkout: shallow\n    machine:\n      boat: { image: " + snapshot + ", size: large }\n" +
 		"inventory: ./inventory.yaml\n"
 	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
@@ -359,8 +359,12 @@ func TestPoolClaimAnnounceFailure(t *testing.T) {
 			return providers.Result{}, false
 		})
 		out := newFlushingBuffer()
-		if err := runPoolClaim(t.Context(), session, "lane-fail-tools", "main", true, out); err == nil {
-			t.Fatal("runPoolClaim succeeded, want tools failure")
+		err := runPoolClaim(t.Context(), session, "lane-fail-tools", "main", true, out)
+		if err == nil || !strings.Contains(err.Error(), "stage tools failed") {
+			t.Fatalf("runPoolClaim = %v, want stage tools failure", err)
+		}
+		if !slices.Contains(fake.Calls(), "destroy bx_lane-fail-tools") {
+			t.Errorf("provider calls = %q, want destroy bx_lane-fail-tools", fake.Calls())
 		}
 		raw, flushes := out.snapshot()
 		if raw != "" || flushes != 0 {
