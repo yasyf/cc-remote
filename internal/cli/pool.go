@@ -7,7 +7,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"sync"
 
 	"github.com/spf13/cobra"
 
@@ -64,25 +63,21 @@ destroy, after which the next fill reaps the record.`,
 			if ref == "" {
 				ref = session.Config.Ref
 			}
-			return runPoolClaim(cmd.Context(), session, args[0], ref, announce, cmd.OutOrStdout())
+			var announceOut io.Writer
+			if announce {
+				announceOut = cmd.OutOrStdout()
+			}
+			claimed, err := claimWorkspaceWith(cmd.Context(), session, args[0], ref, announceOut)
+			if err != nil {
+				return err
+			}
+			return emit(cmd.OutOrStdout(), claimed)
 		},
 	}
 	flags.bind(cmd)
 	cmd.Flags().StringVar(&ref, "ref", "", "branch or tag the workspace checks out (default config.ref)")
 	cmd.Flags().BoolVar(&announce, "announce", false, "emit one JSON preparing line on stdout once a fresh Boat machine's tools are ready, before the final claim JSON")
 	return cmd
-}
-
-func runPoolClaim(ctx context.Context, session *workspace.Session, lane, ref string, announce bool, out io.Writer) error {
-	var announceOut io.Writer
-	if announce {
-		announceOut = out
-	}
-	claimed, err := claimWorkspaceWith(ctx, session, lane, ref, announceOut)
-	if err != nil {
-		return err
-	}
-	return emit(out, claimed)
 }
 
 func claimWorkspace(ctx context.Context, session *workspace.Session, lane, ref string) (poolClaim, error) {
@@ -131,37 +126,16 @@ func claimWorkspaceWith(ctx context.Context, session *workspace.Session, lane, r
 		return poolClaim{Workspace: member.Name, Machine: result.Machine, Allocation: allocationWarm, Replenish: pool.replenish()}, nil
 	}
 	if announce != nil && session.Kind == boat.Name {
-		prev := session.AfterTools
-		var once sync.Once
-		session.AfterTools = func(ctx context.Context, machine string) {
-			if ctx.Err() == nil && machine != "" {
-				once.Do(func() {
-					emitPreparing(announce, lane, machine)
-				})
-			}
-			if prev != nil {
-				prev(ctx, machine)
-			}
+		session.AfterTools = func(_ context.Context, machine string) {
+			_ = writeJSONLine(announce, poolClaimEvent{Event: "preparing", Workspace: lane, Machine: machine})
 		}
-		defer func() { session.AfterTools = prev }()
+		defer func() { session.AfterTools = nil }()
 	}
 	result, err := session.Create(ctx, lane, workspace.Source{Ref: ref})
 	if err != nil {
 		return poolClaim{}, err
 	}
 	return poolClaim{Workspace: result.Name, Machine: result.Machine, Allocation: allocationCreated, Replenish: pool.replenish()}, nil
-}
-
-func emitPreparing(out io.Writer, name, machine string) {
-	if err := writeJSONLine(out, poolClaimEvent{Event: "preparing", Workspace: name, Machine: machine}); err != nil {
-		return
-	}
-	switch flusher := out.(type) {
-	case interface{ Flush() error }:
-		_ = flusher.Flush()
-	case interface{ Flush() }:
-		flusher.Flush()
-	}
 }
 
 func (p *orcaPool) reuseHeld(ctx context.Context, lane, ref string) (*poolClaim, error) {
