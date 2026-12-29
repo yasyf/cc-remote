@@ -73,7 +73,7 @@ func newBoatAnnounceFake() *boatAnnounceFake {
 			Facts: (&boat.Provider{}).Traits(),
 		},
 	}
-	f.Fake.Handle = func(id string, cmd []string, _ []byte) providers.Result {
+	f.Handle = func(id string, cmd []string, _ []byte) providers.Result {
 		joined := strings.Join(cmd, " ")
 		f.mu.Lock()
 		hook := f.execHook
