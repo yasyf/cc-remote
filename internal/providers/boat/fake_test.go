@@ -143,6 +143,7 @@ type fakeServer struct {
 	statusTailBytes   []string
 	killedPIDs        []int
 	attachScript      func(w http.ResponseWriter, r *http.Request, id string, pid, stdoutOff, stderrOff int) bool
+	uploadScript      func(w http.ResponseWriter, r *http.Request) bool
 }
 
 func newFakeServer(t *testing.T) *fakeServer {
@@ -754,9 +755,13 @@ func (f *fakeServer) handleUploadPut(w http.ResponseWriter, r *http.Request, tok
 	f.mu.Lock()
 	f.uploadAuthHeaders = append(f.uploadAuthHeaders, r.Header.Get("Authorization"))
 	localPath, ok := f.uploads[tok]
+	script := f.uploadScript
 	f.mu.Unlock()
 	if !ok {
 		writeErr(w, http.StatusNotFound, "not_found", "missing upload token")
+		return
+	}
+	if script != nil && script(w, r) {
 		return
 	}
 	file, err := os.Create(localPath)
@@ -1704,6 +1709,123 @@ func TestLargeStdinUploadsViaUploadURLAndCleansUp(t *testing.T) {
 	if len(entries) != 0 {
 		t.Errorf("leftover uploaded stdin files after Stream = %d, want 0", len(entries))
 	}
+}
+
+func TestUploadStdinRetriesRestoringRefusal(t *testing.T) {
+	const payload = "memory-limit-stdin-payload\n"
+	for _, tc := range []struct {
+		name string
+		open func() io.Reader
+	}{
+		{name: "seekable", open: func() io.Reader { return strings.NewReader(payload) }},
+		{name: "non-seekable", open: func() io.Reader { return struct{ io.Reader }{strings.NewReader(payload)} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeServer(t)
+			p, sleeps := f.provider(t)
+			machine, err := p.Create(t.Context(), providers.Spec{Name: "alpha", Image: "cc-remote-lean-0123456789abcdef", Size: "large"})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var scriptMu sync.Mutex
+			var seen []string
+			f.mu.Lock()
+			f.uploadScript = func(w http.ResponseWriter, r *http.Request) bool {
+				scriptMu.Lock()
+				defer scriptMu.Unlock()
+				if len(seen) >= 2 {
+					return false
+				}
+				body, readErr := io.ReadAll(r.Body)
+				if readErr != nil {
+					t.Errorf("read upload body: %v", readErr)
+				}
+				seen = append(seen, string(body))
+				w.WriteHeader(http.StatusConflict)
+				_, _ = io.WriteString(w, "Box is restoring; retry in a few seconds")
+				return true
+			}
+			f.mu.Unlock()
+
+			before := len(*sleeps)
+			res, err := p.Exec(t.Context(), machine.ID, []string{"cat"}, tc.open())
+			if err != nil {
+				t.Fatalf("Exec(restoring upload) = %v", err)
+			}
+			if res.ExitCode != 0 || string(res.Stdout) != payload {
+				t.Fatalf("Exec = exit %d stdout %q, want exit 0 stdout %q", res.ExitCode, res.Stdout, payload)
+			}
+			scriptMu.Lock()
+			gotSeen := slices.Clone(seen)
+			scriptMu.Unlock()
+			if !slices.Equal(gotSeen, []string{payload, payload}) {
+				t.Errorf("retried upload bodies = %q, want two full copies of %q", gotSeen, payload)
+			}
+			if len(*sleeps)-before != 2 {
+				t.Errorf("retry sleeps = %d, want 2", len(*sleeps)-before)
+			}
+		})
+	}
+
+	t.Run("unrelated 409 fails immediately", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			write func(w http.ResponseWriter)
+		}{
+			{
+				name: "uncoded",
+				write: func(w http.ResponseWriter) {
+					w.WriteHeader(http.StatusConflict)
+					_, _ = io.WriteString(w, "file already exists")
+				},
+			},
+			{
+				name: "coded",
+				write: func(w http.ResponseWriter) {
+					writeErr(w, http.StatusConflict, "sandbox_not_ready", "sandbox is not ready")
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newFakeServer(t)
+				p, sleeps := f.provider(t)
+				machine, err := p.Create(t.Context(), providers.Spec{Name: "alpha", Image: "cc-remote-lean-0123456789abcdef", Size: "large"})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var scriptMu sync.Mutex
+				attempts := 0
+				f.mu.Lock()
+				f.uploadScript = func(w http.ResponseWriter, r *http.Request) bool {
+					scriptMu.Lock()
+					attempts++
+					scriptMu.Unlock()
+					_, _ = io.Copy(io.Discard, r.Body)
+					tc.write(w)
+					return true
+				}
+				f.mu.Unlock()
+
+				before := len(*sleeps)
+				_, err = p.Exec(t.Context(), machine.ID, []string{"cat"}, strings.NewReader(payload))
+				var status *boat.StatusError
+				if !errors.As(err, &status) || status.Status != http.StatusConflict {
+					t.Fatalf("Exec(unrelated 409) = %v, want HTTP 409 StatusError", err)
+				}
+				scriptMu.Lock()
+				gotAttempts := attempts
+				scriptMu.Unlock()
+				if gotAttempts != 1 {
+					t.Errorf("attempts = %d, want 1", gotAttempts)
+				}
+				if len(*sleeps)-before != 0 {
+					t.Errorf("retry sleeps = %d, want 0", len(*sleeps)-before)
+				}
+			})
+		}
+	})
 }
 
 func TestAttachSurvivesMidFrameEOFAndConnectionResetWithoutGapsOrDuplicates(t *testing.T) {

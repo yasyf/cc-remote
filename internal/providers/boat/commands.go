@@ -202,31 +202,19 @@ func (p *Provider) Detach(ctx context.Context, id string, cmd []string, stdin io
 }
 
 func (p *Provider) uploadStdin(ctx context.Context, id string, stdin io.Reader) (string, error) {
-	if stdin == nil {
-		return "", nil
-	}
-	knownLen := int64(-1)
-	if sized, ok := stdin.(interface{ Len() int }); ok {
-		knownLen = int64(sized.Len())
-		if knownLen == 0 {
-			return "", nil
-		}
-	}
-	var first [1]byte
-	n, err := io.ReadFull(stdin, first[:])
-	if errors.Is(err, io.EOF) {
-		return "", nil
-	}
-	if err != nil {
+	body, start, size, err := prepareStdin(stdin)
+	if err != nil || size <= 0 {
 		return "", err
 	}
 	target := "/tmp/cc-remote-stdin-" + idempotencyKey()
 	var upload fileURLResponse
-	for attempt := 0; attempt <= maxStartingRetries; attempt++ {
+	retries := 0
+	for {
 		err = p.doJSON(ctx, http.MethodPost, "/sandboxes/"+url.PathEscape(id)+"/files/upload-url", nil, fileURLRequest{Path: target}, &upload)
-		if !isRetryableStart(err) || attempt == maxStartingRetries {
+		if !isRetryableStart(err) || retries == maxStartingRetries {
 			break
 		}
+		retries++
 		if sleepErr := p.sleep(ctx, pollInterval); sleepErr != nil {
 			return "", sleepErr
 		}
@@ -239,24 +227,57 @@ func (p *Provider) uploadStdin(ctx context.Context, id string, stdin io.Reader) 
 		return "", fmt.Errorf("boat sandbox %s upload-url returned invalid url %q", id, upload.URL)
 	}
 	method := cmp.Or(upload.Method, http.MethodPut)
-	req, err := http.NewRequestWithContext(ctx, method, parsed.String(), io.MultiReader(bytes.NewReader(first[:n]), stdin))
+	open := func() io.ReadCloser {
+		return io.NopCloser(io.NewSectionReader(body, start, size))
+	}
+	for {
+		req, reqErr := http.NewRequestWithContext(ctx, method, parsed.String(), open())
+		if reqErr != nil {
+			return "", reqErr
+		}
+		req.ContentLength = size
+		req.GetBody = func() (io.ReadCloser, error) { return open(), nil }
+		req.Header.Set("Content-Type", "application/octet-stream")
+		resp, doErr := p.Client.Do(req)
+		if doErr != nil {
+			return "", fmt.Errorf("boat upload stdin on %s: %w", id, doErr)
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return cmp.Or(upload.Path, target), nil
+		}
+		err = parseStatusError(resp.StatusCode, raw)
+		if !isRetryableStart(err) || retries == maxStartingRetries {
+			return "", fmt.Errorf("boat upload stdin on %s: %w", id, err)
+		}
+		retries++
+		if sleepErr := p.sleep(ctx, pollInterval); sleepErr != nil {
+			return "", sleepErr
+		}
+	}
+}
+
+func prepareStdin(stdin io.Reader) (io.ReaderAt, int64, int64, error) {
+	if stdin == nil {
+		return nil, 0, 0, nil
+	}
+	if ra, ok := stdin.(io.ReaderAt); ok {
+		if rs, ok := stdin.(io.ReadSeeker); ok {
+			if start, err := rs.Seek(0, io.SeekCurrent); err == nil {
+				if end, err := rs.Seek(0, io.SeekEnd); err == nil {
+					if _, err := rs.Seek(start, io.SeekStart); err == nil {
+						return ra, start, end - start, nil
+					}
+				}
+			}
+		}
+	}
+	data, err := io.ReadAll(stdin)
 	if err != nil {
-		return "", err
+		return nil, 0, 0, err
 	}
-	if knownLen >= 0 {
-		req.ContentLength = knownLen
-	}
-	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := p.Client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("boat upload stdin on %s: %w", id, err)
-	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	_ = resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("boat upload stdin on %s: %w", id, parseStatusError(resp.StatusCode, raw))
-	}
-	return cmp.Or(upload.Path, target), nil
+	return bytes.NewReader(data), 0, int64(len(data)), nil
 }
 
 func (p *Provider) cleanupFile(ctx context.Context, id, path string) {
@@ -492,7 +513,13 @@ func decodeBase64Lines(raw []byte) ([]byte, error) {
 
 func isRetryableStart(err error) bool {
 	var status *StatusError
-	return errors.As(err, &status) && status.Status == http.StatusConflict && status.Code == "boat_starting"
+	if !errors.As(err, &status) || status.Status != http.StatusConflict {
+		return false
+	}
+	if status.Code == "boat_starting" {
+		return true
+	}
+	return status.Code == "" && strings.Contains(strings.ToLower(status.Message), "box is restoring")
 }
 
 func isSandboxNotReady(err error) bool {
