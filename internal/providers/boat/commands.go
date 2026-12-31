@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/yasyf/cc-remote/internal/providers"
@@ -246,7 +247,9 @@ func (p *Provider) uploadStdin(ctx context.Context, id string, stdin io.Reader) 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return cmp.Or(upload.Path, target), nil
 		}
-		if err := p.awaitStart(ctx, parseStatusError(resp.StatusCode, raw), &retries); err != nil {
+		statusErr := parseStatusError(resp.StatusCode, raw)
+		countRestoring(ctx, statusErr)
+		if err := p.awaitStart(ctx, statusErr, &retries); err != nil {
 			return "", fmt.Errorf("boat upload stdin on %s: %w", id, err)
 		}
 	}
@@ -526,6 +529,18 @@ func isRetryableStart(err error) bool {
 func isRestoring(err error) bool {
 	var status *StatusError
 	return errors.As(err, &status) && status.Status == http.StatusConflict && status.Code == "" && strings.Contains(strings.ToLower(status.Message), "box is restoring")
+}
+
+type restoringKey struct{}
+
+func WithRestoringCount(ctx context.Context, replies *atomic.Int64) context.Context {
+	return context.WithValue(ctx, restoringKey{}, replies)
+}
+
+func countRestoring(ctx context.Context, err error) {
+	if replies, ok := ctx.Value(restoringKey{}).(*atomic.Int64); ok && isRestoring(err) {
+		replies.Add(1)
+	}
 }
 
 func isSandboxNotReady(err error) bool {

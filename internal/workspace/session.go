@@ -443,7 +443,7 @@ func (s *Session) Poolable() error {
 }
 
 func (s *Session) create(ctx context.Context, name string, source Source, labels map[string]string, afterTools func(context.Context, string)) (result *Result, err error) {
-	ctx = s.begin(ctx)
+	ctx = s.begin(ctx, state.Appended(s.State.PhaseLog(name)))
 	defer func() { s.summarize(ctx, name, err) }()
 	if err := state.ValidateName(name); err != nil {
 		return nil, err
@@ -990,7 +990,7 @@ func (s *Session) source(ctx context.Context, machine string, from artifactSourc
 }
 
 func (s *Session) FetchHelper(ctx context.Context, machine string) error {
-	ctx = s.begin(ctx)
+	ctx = s.begin(ctx, io.Discard)
 	fetch, err := s.source(ctx, machine, artifactSource{images.HelperArtifact, laneMain, s.Config.Orca.BootstrapHelper.Source})
 	if err != nil {
 		return err
@@ -1352,7 +1352,7 @@ func (s *Session) discard(ctx context.Context, machine, owner string) error {
 }
 
 func (s *Session) Resume(ctx context.Context, name string) (*Result, error) {
-	ctx = s.begin(ctx)
+	ctx = s.begin(ctx, state.Appended(s.State.PhaseLog(name)))
 	held, err := s.State.Hold(name)
 	if err != nil {
 		return nil, err
@@ -1377,7 +1377,7 @@ func (s *Session) Resume(ctx context.Context, name string) (*Result, error) {
 }
 
 func (s *Session) Reuse(ctx context.Context, name string, source Source) (*Result, error) {
-	ctx = s.begin(ctx)
+	ctx = s.begin(ctx, state.Appended(s.State.PhaseLog(name)))
 	if err := source.Validate(); err != nil {
 		return nil, err
 	}

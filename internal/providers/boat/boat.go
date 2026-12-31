@@ -808,6 +808,7 @@ func (p *Provider) doStream(ctx context.Context, method, path string, headers ma
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
 		statusErr := parseStatusError(resp.StatusCode, raw)
+		countRestoring(ctx, statusErr)
 		if resp.StatusCode == http.StatusTooManyRequests {
 			if statusErr.FreesAt.IsZero() {
 				switch {

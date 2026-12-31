@@ -7,18 +7,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"maps"
+	"net/http"
 	"os"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/yasyf/cc-remote/internal/providers"
+	"github.com/yasyf/cc-remote/internal/providers/boat"
+	"github.com/yasyf/cc-remote/internal/state"
 )
 
 type tickingClock struct {
@@ -118,7 +123,7 @@ func TestTimedPhasesLogTheirSpanAndTheSummaryListsThem(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var logged bytes.Buffer
 			s := &Session{Log: slog.New(slog.NewJSONHandler(&logged, nil)), Now: tt.clock.now}
-			ctx := s.begin(context.Background())
+			ctx := s.begin(context.Background(), io.Discard)
 			err := tt.run(ctx, s)
 			if !errors.Is(err, tt.err) {
 				t.Fatalf("timed = %v, want %v unchanged", err, tt.err)
@@ -134,10 +139,60 @@ func TestTimedPhasesLogTheirSpanAndTheSummaryListsThem(t *testing.T) {
 	}
 }
 
+type restoringOnce map[string]bool
+
+func (seen restoringOnce) RoundTrip(r *http.Request) (*http.Response, error) {
+	status, body := http.StatusOK, `{"url": "https://upload.example/stdin", "processId": 7}`
+	if !seen[r.URL.Path] {
+		seen[r.URL.Path] = true
+		status, body = http.StatusConflict, "Box is restoring; retry in a few seconds."
+	}
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestASuccessfulStartSavesItsPhaseTimesAndRestoringReplies(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		provider, err := boat.New(boat.Config{TTL: boat.DefaultTTL, StateDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		provider.Token = func() (string, error) { return "token", nil }
+		provider.Client = &http.Client{Transport: restoringOnce{}}
+		s := &Session{Log: slog.New(slog.DiscardHandler), Now: time.Now, State: state.Dir(t.TempDir())}
+		path := s.State.PhaseLog("ws-1")
+		ctx := s.begin(t.Context(), state.Appended(path))
+		if err := s.timed(ctx, laneMain, "memory.limit", "bx_1", func(ctx context.Context) error {
+			_, err := provider.Detach(ctx, "bx_1", []string{"cat"}, strings.NewReader("in"))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.timed(ctx, laneCheckout, "checkout", "bx_1", func(context.Context) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for line := range strings.Lines(string(saved)) {
+			_, attrs, _ := strings.Cut(line, " msg=phase ")
+			got = append(got, attrs)
+		}
+		want := []string{
+			"phase=memory.limit lane=main machine=bx_1 start=0 end=3 seconds=3 ok=true restoring=3\n",
+			"phase=checkout lane=checkout machine=bx_1 start=3 end=3 seconds=0 ok=true restoring=0\n",
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("saved phases = %q, want %q", got, want)
+		}
+	})
+}
+
 func TestTheSummaryListsPhasesInStartOrder(t *testing.T) {
 	var logged bytes.Buffer
 	s := &Session{Log: slog.New(slog.NewJSONHandler(&logged, nil)), Now: at(0, 3, 4, 1, 2, 5).now}
-	ctx := s.begin(context.Background())
+	ctx := s.begin(context.Background(), io.Discard)
 	for _, phase := range []string{"tools.publish", "machine.create"} {
 		if err := s.timed(ctx, laneMain, phase, "ws-1", func(context.Context) error { return nil }); err != nil {
 			t.Fatal(err)
@@ -162,8 +217,8 @@ func TestOperationsOnOneSessionOwnTheirSpansAndExecCounts(t *testing.T) {
 	h.session.Log = slog.New(slog.NewJSONHandler(&logged, nil))
 	clock := at(0, 10, 1, 2, 11, 12, 3, 13)
 	h.session.Now = clock.now
-	first := h.session.begin(context.Background())
-	second := h.session.begin(context.Background())
+	first := h.session.begin(context.Background(), io.Discard)
+	second := h.session.begin(context.Background(), io.Discard)
 	if err := h.session.timed(first, laneMain, "memory.limit", "ws-1", func(context.Context) error {
 		return h.session.exec("ws-1")(first, []string{"true"}, nil)
 	}); err != nil {

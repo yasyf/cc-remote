@@ -39,6 +39,9 @@ func ValidateName(name string) error {
 func (d Dir) Workspace(name string) string {
 	return filepath.Join(string(d), "workspaces", name+".json")
 }
+func (d Dir) PhaseLog(name string) string {
+	return filepath.Join(string(d), "phases", name+".log")
+}
 func (d Dir) Tailnet() string     { return filepath.Join(string(d), "tailnet") }
 func (d Dir) AWSSessions() string { return filepath.Join(string(d), "aws") }
 func (d Dir) EnvLine(key string) string {
@@ -224,6 +227,20 @@ func Write(path string, data []byte) error {
 		return err
 	}
 	return syncDir(filepath.Dir(path))
+}
+
+type Appended string
+
+func (path Appended) Write(data []byte) (int, error) {
+	if err := os.MkdirAll(filepath.Dir(string(path)), 0o700); err != nil {
+		return 0, err
+	}
+	file, err := os.OpenFile(string(path), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	n, err := file.Write(data)
+	return n, errors.Join(err, file.Close())
 }
 
 func Load(path string, into any) (bool, error) {
