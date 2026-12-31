@@ -180,13 +180,13 @@ func (p *Provider) Detach(ctx context.Context, id string, cmd []string, stdin io
 	}
 	req := commandRequest{Command: command, Detached: true}
 	var started commandStartedResponse
-	for attempt := 0; attempt <= maxStartingRetries; attempt++ {
+	retries := 0
+	for {
 		err = p.doJSON(ctx, http.MethodPost, "/sandboxes/"+url.PathEscape(id)+"/commands", nil, req, &started)
-		if !isRetryableStart(err) || attempt == maxStartingRetries {
+		if err == nil {
 			break
 		}
-		if sleepErr := p.sleep(ctx, pollInterval); sleepErr != nil {
-			err = sleepErr
+		if err = p.awaitStart(ctx, err, &retries); err != nil {
 			break
 		}
 	}
@@ -211,12 +211,11 @@ func (p *Provider) uploadStdin(ctx context.Context, id string, stdin io.Reader) 
 	retries := 0
 	for {
 		err = p.doJSON(ctx, http.MethodPost, "/sandboxes/"+url.PathEscape(id)+"/files/upload-url", nil, fileURLRequest{Path: target}, &upload)
-		if !isRetryableStart(err) || retries == maxStartingRetries {
+		if err == nil {
 			break
 		}
-		retries++
-		if sleepErr := p.sleep(ctx, pollInterval); sleepErr != nil {
-			return "", sleepErr
+		if err = p.awaitStart(ctx, err, &retries); err != nil {
+			break
 		}
 	}
 	if err != nil {
@@ -247,15 +246,23 @@ func (p *Provider) uploadStdin(ctx context.Context, id string, stdin io.Reader) 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return cmp.Or(upload.Path, target), nil
 		}
-		err = parseStatusError(resp.StatusCode, raw)
-		if !isRetryableStart(err) || retries == maxStartingRetries {
+		if err := p.awaitStart(ctx, parseStatusError(resp.StatusCode, raw), &retries); err != nil {
 			return "", fmt.Errorf("boat upload stdin on %s: %w", id, err)
 		}
-		retries++
-		if sleepErr := p.sleep(ctx, pollInterval); sleepErr != nil {
-			return "", sleepErr
-		}
 	}
+}
+
+func (p *Provider) awaitStart(ctx context.Context, err error, retries *int) error {
+	if _, bounded := ctx.Deadline(); !bounded || !isRestoring(err) {
+		if !isRetryableStart(err) || *retries == maxStartingRetries {
+			return err
+		}
+		*retries++
+	}
+	if sleepErr := p.sleep(ctx, pollInterval); sleepErr != nil {
+		return fmt.Errorf("%w: %w", sleepErr, err)
+	}
+	return nil
 }
 
 func prepareStdin(stdin io.Reader) (io.ReaderAt, int64, int64, error) {
@@ -513,13 +520,12 @@ func decodeBase64Lines(raw []byte) ([]byte, error) {
 
 func isRetryableStart(err error) bool {
 	var status *StatusError
-	if !errors.As(err, &status) || status.Status != http.StatusConflict {
-		return false
-	}
-	if status.Code == "boat_starting" {
-		return true
-	}
-	return status.Code == "" && strings.Contains(strings.ToLower(status.Message), "box is restoring")
+	return isRestoring(err) || errors.As(err, &status) && status.Status == http.StatusConflict && status.Code == "boat_starting"
+}
+
+func isRestoring(err error) bool {
+	var status *StatusError
+	return errors.As(err, &status) && status.Status == http.StatusConflict && status.Code == "" && strings.Contains(strings.ToLower(status.Message), "box is restoring")
 }
 
 func isSandboxNotReady(err error) bool {

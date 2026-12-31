@@ -23,6 +23,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -1826,6 +1827,49 @@ func TestUploadStdinRetriesRestoringRefusal(t *testing.T) {
 			})
 		}
 	})
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRestoringBoxIsWaitedForUntilTheDeadline(t *testing.T) {
+	const within = 2 * time.Minute
+	for _, tc := range []struct {
+		name     string
+		restored time.Duration
+		took     time.Duration
+		want     error
+	}{
+		{name: "restored after 40 s", restored: 40 * time.Second, took: 40 * time.Second},
+		{name: "never restored", restored: time.Hour, took: within, want: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				p, err := boat.New(boat.Config{TTL: boat.DefaultTTL, StateDir: t.TempDir()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.Token = func() (string, error) { return "token", nil }
+				p.Client = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+					status, body := http.StatusOK, `{"url": "https://upload.example/stdin", "processId": 7}`
+					if r.Method == http.MethodPut && time.Since(start) < tc.restored {
+						status, body = http.StatusConflict, "Box is restoring; retry in a few seconds."
+					}
+					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}
+				ctx, cancel := context.WithTimeout(t.Context(), within)
+				defer cancel()
+				if _, err := p.Detach(ctx, "bx_1", []string{"cat"}, strings.NewReader("in")); !errors.Is(err, tc.want) {
+					t.Errorf("Detach = %v, want %v", err, tc.want)
+				}
+				if took := time.Since(start); took != tc.took {
+					t.Errorf("Detach took %s, want %s", took, tc.took)
+				}
+			})
+		})
+	}
 }
 
 func TestAttachSurvivesMidFrameEOFAndConnectionResetWithoutGapsOrDuplicates(t *testing.T) {
