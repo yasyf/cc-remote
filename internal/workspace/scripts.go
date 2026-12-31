@@ -53,7 +53,7 @@ func CheckoutScript(root, repository string, source Source, checkout config.Chec
 		"root="+remote.Quote(root),
 		"ref="+remote.Quote(source.Ref),
 		"at=$(date +%s)",
-		`mark() { now=$(date +%s); echo "step $1 $((now - at))"; at=$now; }`,
+		`mark() { now=${2:-$(date +%s)}; echo "step $1 $((now - at))"; at=$now; }`,
 	)
 	if source.pinned() {
 		return remote.Script(append(append(lines,
@@ -72,9 +72,8 @@ func CheckoutScript(root, repository string, source Source, checkout config.Chec
 	return remote.Script(append(append(lines,
 		`if [ ! -d "$root/.git" ]; then`,
 		`  mkdir -p "$(dirname "$root")"`,
-		`  git "$@" clone --quiet --no-checkout`+filter+` --branch "$ref" --single-branch `+remote.Quote(repository)+` "$root"`,
-		"  mark clone",
-		`  git "$@" -C "$root" checkout --quiet`,
+		`  git "$@" clone --quiet`+filter+` --branch "$ref" --single-branch `+remote.Quote(repository)+` "$root"`,
+		`  mark clone "$(date -r "$root/.git/HEAD" +%s)"`,
 		"else",
 		`  git "$@" -C "$root" fetch --quiet --prune`+filter+` origin "$ref"`,
 		"  mark fetch",

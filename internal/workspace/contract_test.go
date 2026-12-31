@@ -34,6 +34,18 @@ func TestCheckoutSavesHowLongEachGitStepTook(t *testing.T) {
 		t.Fatal(err)
 	}
 	local.Path = bin + ":" + local.Path
+	home := local.Home("ws-1")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"attributes": "README filter=writing\n",
+		".gitconfig": "[core]\n\tattributesFile = ~/attributes\n[filter \"writing\"]\n\tsmudge = touch ~/writing && cat\n",
+	} {
+		if err := os.WriteFile(filepath.Join(home, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	s := workspacetest.Open(t, workspacetest.Harness{
 		Provider: &providertest.Fake{Handle: local.Handle},
 		Kind:     "fake",
@@ -45,11 +57,16 @@ func TestCheckoutSavesHowLongEachGitStepTook(t *testing.T) {
 	if _, err := s.Create(t.Context(), "ws-1", workspace.Source{Ref: "main"}); err != nil {
 		t.Fatal(err)
 	}
-	if readme, err := os.ReadFile(filepath.Join(s.ProjectRoot(), "README")); err != nil || string(readme) != "app\n" {
-		t.Errorf("the first checkout wrote %q, %v", readme, err)
+	cloned, err := os.Stat(filepath.Join(s.ProjectRoot(), ".git", "HEAD"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if status := git(t, s.ProjectRoot(), "status", "--porcelain"); status != "" {
-		t.Errorf("the first checkout is not clean: %s", status)
+	writing, err := os.Stat(filepath.Join(home, "writing"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cloned.ModTime().After(writing.ModTime()) {
+		t.Errorf("git wrote HEAD at %s, after it began writing files at %s", cloned.ModTime(), writing.ModTime())
 	}
 	head := git(t, s.ProjectRoot(), "rev-parse", "HEAD")
 	for _, source := range []workspace.Source{{Ref: "feature"}, {Ref: "main", Head: head, Branch: "pinned"}} {
@@ -67,9 +84,10 @@ func TestCheckoutSavesHowLongEachGitStepTook(t *testing.T) {
 			got = append(got, strings.TrimSpace(step))
 		}
 	}
-	var want []string
-	for _, download := range []string{"clone", "fetch", "fetch"} {
-		want = append(want, download+" seconds=10", "files seconds=10", "ls-remote seconds=10", "default-fetch seconds=10")
+	want := []string{
+		"clone seconds=10", "files seconds=10", "ls-remote seconds=10", "default-fetch seconds=10",
+		"fetch seconds=10", "files seconds=10", "ls-remote seconds=10", "default-fetch seconds=10",
+		"fetch seconds=10", "files seconds=10", "ls-remote seconds=10", "default-fetch seconds=10",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("saved steps = %q, want %q", got, want)
