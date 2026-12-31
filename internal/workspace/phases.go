@@ -120,7 +120,7 @@ func (s *Session) timed(ctx context.Context, lane, phase, machine string, run fu
 	recorded := span{lane: lane, phase: phase, start: start.Sub(op.started), end: end.Sub(op.started), ok: err == nil}
 	attrs := []any{"phase", phase, "lane", lane, "machine", machine, "start", seconds(recorded.start), "end", seconds(recorded.end), "seconds", seconds(recorded.end - recorded.start), "ok", recorded.ok}
 	s.Log.Info("phase", attrs...)
-	op.saved.Info("phase", append(attrs, "restoring", restoring.Load())...)
+	op.saved.With("restoring", restoring.Load()).Info("phase", attrs...)
 	op.mu.Lock()
 	defer op.mu.Unlock()
 	op.spans = append(op.spans, recorded)

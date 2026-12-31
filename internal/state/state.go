@@ -39,6 +39,7 @@ func ValidateName(name string) error {
 func (d Dir) Workspace(name string) string {
 	return filepath.Join(string(d), "workspaces", name+".json")
 }
+
 func (d Dir) PhaseLog(name string) string {
 	return filepath.Join(string(d), "phases", name+".log")
 }

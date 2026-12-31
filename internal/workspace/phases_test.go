@@ -180,8 +180,8 @@ func TestASuccessfulStartSavesItsPhaseTimesAndRestoringReplies(t *testing.T) {
 			got = append(got, attrs)
 		}
 		want := []string{
-			"phase=memory.limit lane=main machine=bx_1 start=0 end=3 seconds=3 ok=true restoring=3\n",
-			"phase=checkout lane=checkout machine=bx_1 start=3 end=3 seconds=0 ok=true restoring=0\n",
+			"restoring=3 phase=memory.limit lane=main machine=bx_1 start=0 end=3 seconds=3 ok=true\n",
+			"restoring=0 phase=checkout lane=checkout machine=bx_1 start=3 end=3 seconds=0 ok=true\n",
 		}
 		if !slices.Equal(got, want) {
 			t.Errorf("saved phases = %q, want %q", got, want)
