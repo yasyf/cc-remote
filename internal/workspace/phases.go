@@ -5,12 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/yasyf/cc-remote/internal/providers/boat"
 )
 
 const (
@@ -68,6 +71,7 @@ type span struct {
 
 type operation struct {
 	started time.Time
+	saved   *slog.Logger
 	execs   atomic.Int64
 	mu      sync.Mutex
 	spans   []span
@@ -84,8 +88,8 @@ func (e *PhaseError) Error() string { return e.Err.Error() }
 
 func (e *PhaseError) Unwrap() error { return e.Err }
 
-func (s *Session) begin(ctx context.Context) context.Context {
-	return context.WithValue(ctx, operationKey{}, &operation{started: s.Now()})
+func (s *Session) begin(ctx context.Context, phases io.Writer) context.Context {
+	return context.WithValue(ctx, operationKey{}, &operation{started: s.Now(), saved: slog.New(slog.NewTextHandler(phases, nil))})
 }
 
 func current(ctx context.Context) *operation {
@@ -104,7 +108,8 @@ func (s *Session) timed(ctx context.Context, lane, phase, machine string, run fu
 	if !ok {
 		panic("phase " + phase + " has no deadline")
 	}
-	bounded, cancel := context.WithTimeout(ctx, within)
+	var restoring atomic.Int64
+	bounded, cancel := context.WithTimeout(boat.WithRestoringCount(ctx, &restoring), within)
 	defer cancel()
 	start := s.Now()
 	err := run(bounded)
@@ -113,7 +118,9 @@ func (s *Session) timed(ctx context.Context, lane, phase, machine string, run fu
 	}
 	end := s.Now()
 	recorded := span{lane: lane, phase: phase, start: start.Sub(op.started), end: end.Sub(op.started), ok: err == nil}
-	s.Log.Info("phase", "phase", phase, "lane", lane, "machine", machine, "start", seconds(recorded.start), "end", seconds(recorded.end), "seconds", seconds(recorded.end-recorded.start), "ok", recorded.ok)
+	attrs := []any{"phase", phase, "lane", lane, "machine", machine, "start", seconds(recorded.start), "end", seconds(recorded.end), "seconds", seconds(recorded.end - recorded.start), "ok", recorded.ok}
+	s.Log.Info("phase", attrs...)
+	op.saved.With("restoring", restoring.Load()).Info("phase", attrs...)
 	op.mu.Lock()
 	defer op.mu.Unlock()
 	op.spans = append(op.spans, recorded)
