@@ -1182,7 +1182,10 @@ func (s *Session) checkout(ctx context.Context, record *Record) error {
 		return err
 	}
 	if err := s.timed(ctx, laneCheckout, "checkout", machine, func(ctx context.Context) error {
-		_, err := s.run(ctx, machine, CheckoutScript(root, s.Config.Repository, record.Source, s.profile.Checkout), strings.NewReader(token+"\n"))
+		out, err := s.run(ctx, machine, CheckoutScript(root, s.Config.Repository, record.Source, s.profile.Checkout), strings.NewReader(token+"\n"))
+		for _, step := range stepMark.FindAllStringSubmatch(string(out), -1) {
+			current(ctx).saved.Info("step", "phase", "checkout", "machine", machine, "step", step[1], "seconds", step[2])
+		}
 		return err
 	}); err != nil {
 		return err

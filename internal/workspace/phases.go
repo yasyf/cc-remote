@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"regexp"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -60,6 +61,8 @@ var phaseWithin = map[string]time.Duration{
 	"tailnet.enroll":         10 * time.Minute,
 	"ssh.target":             5 * time.Minute,
 }
+
+var stepMark = regexp.MustCompile(`(?m)^step ([a-z-]+) (-?[0-9]+)$`)
 
 type span struct {
 	lane  string

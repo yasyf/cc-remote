@@ -52,6 +52,8 @@ func CheckoutScript(root, repository string, source Source, checkout config.Chec
 	lines := append(gitCredentials(),
 		"root="+remote.Quote(root),
 		"ref="+remote.Quote(source.Ref),
+		"at=$(date +%s)",
+		`mark() { now=$(date +%s); echo "step $1 $((now - at))"; at=$now; }`,
 	)
 	if source.pinned() {
 		return remote.Script(append(append(lines,
@@ -62,17 +64,23 @@ func CheckoutScript(root, repository string, source Source, checkout config.Chec
 			`  git -C "$root" remote add origin `+remote.Quote(repository),
 			"fi",
 			`git "$@" -C "$root" fetch --quiet`+filter+` origin "$head" || { echo "`+remote.Prefix+`: $ref no longer offers the pinned commit $head" >&2; exit 1; }`,
+			"mark fetch",
 			`git -C "$root" checkout --quiet --force -B `+remote.Quote(source.Branch)+` "$head"`,
+			"mark files",
 		), trackDefaultBranch(filter)...)...)
 	}
 	return remote.Script(append(append(lines,
 		`if [ ! -d "$root/.git" ]; then`,
 		`  mkdir -p "$(dirname "$root")"`,
-		`  git "$@" clone --quiet`+filter+` --branch "$ref" --single-branch `+remote.Quote(repository)+` "$root"`,
+		`  git "$@" clone --quiet --no-checkout`+filter+` --branch "$ref" --single-branch `+remote.Quote(repository)+` "$root"`,
+		"  mark clone",
+		`  git "$@" -C "$root" checkout --quiet`,
 		"else",
 		`  git "$@" -C "$root" fetch --quiet --prune`+filter+` origin "$ref"`,
+		"  mark fetch",
 		`  git -C "$root" checkout --quiet --force -B "$ref" FETCH_HEAD`,
 		"fi",
+		"mark files",
 		`if git -C "$root" rev-parse --quiet --verify "refs/remotes/origin/$ref" > /dev/null; then git -C "$root" branch --quiet --set-upstream-to "origin/$ref"; fi`,
 	), trackDefaultBranch(filter)...)...)
 }
@@ -80,7 +88,9 @@ func CheckoutScript(root, repository string, source Source, checkout config.Chec
 func trackDefaultBranch(filter string) []string {
 	return []string{
 		`trunk="$(git "$@" -C "$root" ls-remote --symref origin HEAD | awk '$1 == "ref:" { sub("^refs/heads/", "", $2); print $2 }')"`,
+		"mark ls-remote",
 		`git "$@" -C "$root" fetch --quiet` + filter + ` origin "+refs/heads/$trunk:refs/remotes/origin/$trunk"`,
+		"mark default-fetch",
 		`git -C "$root" remote set-head origin "$trunk"`,
 	}
 }
