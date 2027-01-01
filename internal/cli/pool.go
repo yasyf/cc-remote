@@ -14,6 +14,8 @@ import (
 	"github.com/yasyf/cc-remote/internal/workspace"
 )
 
+var ErrClaimUncertain = errors.New("claim allocation is uncertain")
+
 type poolClaim struct {
 	Workspace  string         `json:"workspace"`
 	Machine    string         `json:"machine"`
@@ -358,17 +360,13 @@ func (p *orcaPool) reuseNamed(ctx context.Context, lane, ref string) (*poolClaim
 		return nil, fmt.Errorf("workspace record for %s names %s", lane, record.Name)
 	}
 	if record.Unverified || record.Machine == "" {
-		p.session.Log.Warn("an incomplete workspace held under the claim name is removed and replaced", "lane", lane, "machine", record.Machine)
-		if err := removeBrokenNamed(ctx, p.session, lane, record); err != nil {
-			return nil, fmt.Errorf("replace incomplete workspace %s: %w", lane, err)
-		}
-		return nil, nil
+		return nil, p.recoverUnverifiedNamed(ctx, lane, record)
 	}
 	machine, err := p.session.Provider.Get(ctx, record.Machine)
 	switch {
 	case errors.Is(err, providers.ErrNotFound):
 		p.session.Log.Warn("a workspace held under the claim name has no machine at the provider, so its record is removed and replaced", "lane", lane, "machine", record.Machine)
-		if err := removeBrokenNamed(ctx, p.session, lane, record); err != nil {
+		if err := removeBrokenNamed(ctx, p.session, lane); err != nil {
 			return nil, fmt.Errorf("replace missing workspace %s: %w", lane, err)
 		}
 		return nil, nil
@@ -383,7 +381,7 @@ func (p *orcaPool) reuseNamed(ctx context.Context, lane, ref string) (*poolClaim
 			return nil, err
 		}
 		p.session.Log.Warn("an existing workspace held under the claim name is unusable, so it is destroyed and replaced", "lane", lane, "machine", record.Machine, "failure", failureOf(err).describe())
-		if destroyErr := removeBrokenNamed(ctx, p.session, lane, record); destroyErr != nil {
+		if destroyErr := removeBrokenNamed(ctx, p.session, lane); destroyErr != nil {
 			return nil, fmt.Errorf("replace unusable workspace %s: %w", lane, errors.Join(err, destroyErr))
 		}
 		return nil, nil
@@ -391,12 +389,46 @@ func (p *orcaPool) reuseNamed(ctx context.Context, lane, ref string) (*poolClaim
 	return &poolClaim{Workspace: result.Name, Machine: result.Machine, Allocation: allocationCreated, Replenish: p.replenish()}, nil
 }
 
-func removeBrokenNamed(ctx context.Context, session *workspace.Session, name string, record *workspace.Record) error {
+func (p *orcaPool) recoverUnverifiedNamed(ctx context.Context, lane string, record *workspace.Record) error {
+	if record.Machine == "" {
+		machines, err := p.session.Provider.List(ctx, map[string]string{workspace.LabelWorkspace: lane})
+		if err != nil {
+			return fmt.Errorf("observe incomplete workspace %s: %w", lane, err)
+		}
+		matched := matchingWorkspaceMachines(machines, record.Provider, lane)
+		if len(matched) == 0 {
+			p.session.Log.Warn("leaving an unverified workspace record in place because the provider read confirmed no machine", "lane", lane, "provider", record.Provider)
+			return fmt.Errorf("%w: %s workspace %s has an unverified create record with no machine ID and no labelled machine at the provider; keeping its record instead of allocating again", ErrClaimUncertain, record.Provider, lane)
+		}
+		p.session.Log.Warn("an incomplete workspace held under the claim name is removed and replaced", "lane", lane, "machine", record.Machine)
+		destroyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedStopWithin)
+		defer cancel()
+		if err := destroyUnassigned(destroyCtx, p.session, lane, matched); err != nil {
+			return fmt.Errorf("replace incomplete workspace %s: %w", lane, err)
+		}
+		return nil
+	}
+	machine, err := p.session.Provider.Get(ctx, record.Machine)
+	switch {
+	case errors.Is(err, providers.ErrNotFound):
+		p.session.Log.Warn("leaving an unverified workspace record in place because its machine was not found at the provider", "lane", lane, "provider", record.Provider, "machine", record.Machine)
+		return fmt.Errorf("%w: %s workspace %s has an unverified create record for machine %s, which was not found at the provider; keeping its record instead of allocating again", ErrClaimUncertain, record.Provider, lane, record.Machine)
+	case err != nil:
+		return fmt.Errorf("observe incomplete workspace %s: %w", lane, err)
+	case machine.ID != record.Machine || machine.Provider != record.Provider || machine.Labels[workspace.LabelWorkspace] != lane:
+		p.session.Log.Warn("leaving an unverified workspace record in place because its machine lacks confirmed ownership", "lane", lane, "provider", record.Provider, "machine", record.Machine)
+		return fmt.Errorf("%w: %s machine %s does not carry the ownership of workspace %s; keeping its record instead of allocating again", ErrClaimUncertain, record.Provider, record.Machine, lane)
+	}
+	p.session.Log.Warn("an incomplete workspace held under the claim name is removed and replaced", "lane", lane, "machine", record.Machine)
+	if err := removeBrokenNamed(ctx, p.session, lane); err != nil {
+		return fmt.Errorf("replace incomplete workspace %s: %w", lane, err)
+	}
+	return nil
+}
+
+func removeBrokenNamed(ctx context.Context, session *workspace.Session, name string) error {
 	destroyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedStopWithin)
 	defer cancel()
-	if record.Machine == "" {
-		return cleanupUnassigned(destroyCtx, session, name, record)
-	}
 	err := session.Destroy(destroyCtx, name)
 	if errors.Is(err, workspace.ErrNotRecorded) {
 		return nil
@@ -409,10 +441,21 @@ func cleanupUnassigned(ctx context.Context, session *workspace.Session, name str
 	if err != nil {
 		return err
 	}
+	return destroyUnassigned(ctx, session, name, matchingWorkspaceMachines(machines, record.Provider, name))
+}
+
+func matchingWorkspaceMachines(machines []providers.Machine, provider, name string) []providers.Machine {
+	var matched []providers.Machine
 	for _, machine := range machines {
-		if machine.Provider != record.Provider || machine.Labels[workspace.LabelWorkspace] != name {
-			continue
+		if machine.Provider == provider && machine.Labels[workspace.LabelWorkspace] == name {
+			matched = append(matched, machine)
 		}
+	}
+	return matched
+}
+
+func destroyUnassigned(ctx context.Context, session *workspace.Session, name string, machines []providers.Machine) error {
+	for _, machine := range machines {
 		if err := session.Provider.Destroy(ctx, machine.ID); err != nil && !errors.Is(err, providers.ErrNotFound) {
 			return err
 		}
