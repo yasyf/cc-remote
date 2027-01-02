@@ -164,7 +164,7 @@ func TestASpriteWorkspaceStaysListedAndReachableAfterOverflowIsRemoved(t *testin
 		if err := json.Unmarshal(out.Bytes(), &status); err != nil {
 			t.Fatal(err)
 		}
-		var names []string
+		names := make([]string, 0, len(status.Workspaces))
 		for _, record := range status.Workspaces {
 			names = append(names, record.Name)
 		}
