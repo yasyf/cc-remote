@@ -97,11 +97,20 @@ func (f *selection) openRecorded(name string) (*workspace.Session, error) {
 }
 
 func (f *selection) openNamed(name string) (*workspace.Session, error) {
-	session, err := f.openRecorded(name)
-	if errors.Is(err, workspace.ErrNotRecorded) {
+	cfg, err := config.Load(cmp.Or(f.config, config.DefaultPath()))
+	if err != nil {
+		return nil, err
+	}
+	record := &workspace.Record{}
+	if f.provider != "" || state.ValidateName(name) != nil {
 		return f.open()
 	}
-	return session, err
+	if found, _ := state.Load(cfg.State().Workspace(name), record); found {
+		if _, configured := cfg.Providers[record.Provider]; configured {
+			f.provider = record.Provider
+		}
+	}
+	return f.open()
 }
 
 func openProvider(cfg *config.Config, kind string) (providers.Provider, error) {
