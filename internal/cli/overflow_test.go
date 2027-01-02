@@ -1,11 +1,14 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -89,22 +92,28 @@ func TestPoolClaimNamesBothRefusalsAndCleansUpWhenTheOverflowProviderIsFullToo(t
 	w.free("ccu-lane-b")
 }
 
-func TestMachineCommandsRouteToTheProviderThatRecordedTheMachine(t *testing.T) {
+func writeBoatAndSpritesConfig(t *testing.T, overflow string) (string, string) {
+	t.Helper()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte("version: 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfgPath := filepath.Join(dir, "config.yaml")
-	body := "repository: https://github.com/example/app\nref: main\nprovider: boat\noverflow: sprites\nprofile: lean\n" +
+	body := "repository: https://github.com/example/app\nref: main\nprovider: boat\n" + overflow + "profile: lean\n" +
 		"state_dir: " + filepath.Join(dir, "state") + "\n" +
 		"providers:\n  boat: {}\n  sprites: { org: example }\n" +
 		"workspace_dirs:\n  boat: /home/user\n  sprites: /home/sprite\n" +
-		"profiles:\n  lean:\n    checkout: shallow\n" +
+		"profiles:\n  lean:\n    checkout: shallow\n    machine:\n      boat: { image: cc-remote-lean-0123456789abcdef, size: large }\n" +
 		"inventory: ./inventory.yaml\n"
 	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	spilled := providers.Records{Dir: filepath.Join(dir, "state", sprites.Name, "machines")}
+	return cfgPath, filepath.Join(dir, "state")
+}
+
+func TestMachineCommandsRouteToTheProviderThatRecordedTheMachine(t *testing.T) {
+	cfgPath, stateDir := writeBoatAndSpritesConfig(t, "overflow: sprites\n")
+	spilled := providers.Records{Dir: filepath.Join(stateDir, sprites.Name, "machines")}
 	if err := spilled.Save("ccu-lane-c", map[string]string{workspace.LabelWorkspace: "ccu-lane-c"}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -129,5 +138,52 @@ func TestMachineCommandsRouteToTheProviderThatRecordedTheMachine(t *testing.T) {
 				t.Errorf("machines(%s) = %T with records %s, want %T", tt.machine, provider, records.Dir, tt.want)
 			}
 		})
+	}
+}
+
+func TestASpriteWorkspaceStaysListedAndReachableAfterOverflowIsRemoved(t *testing.T) {
+	cfgPath, stateDir := writeBoatAndSpritesConfig(t, "")
+	for _, record := range []workspace.Record{
+		{Name: "ccu-lane-boat", Provider: boat.Name, Profile: "lean", Machine: "bx_0123456789abcdef"},
+		{Name: "ccu-lane-sprite", Provider: sprites.Name, Profile: "lean", Machine: "ccu-lane-sprite"},
+	} {
+		if err := state.Save(state.Dir(stateDir).Workspace(record.Name), record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listed := func(args ...string) []string {
+		t.Helper()
+		var out bytes.Buffer
+		cmd := newStatusCmd()
+		cmd.SetOut(&out)
+		cmd.SetArgs(append([]string{"--config", cfgPath}, args...))
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		var status workspace.Status
+		if err := json.Unmarshal(out.Bytes(), &status); err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, record := range status.Workspaces {
+			names = append(names, record.Name)
+		}
+		slices.Sort(names)
+		return names
+	}
+	if got := listed(); !slices.Equal(got, []string{"ccu-lane-boat", "ccu-lane-sprite"}) {
+		t.Errorf("status = %v, want the Boat and the Sprite workspace", got)
+	}
+	if got := listed("--provider", boat.Name); !slices.Equal(got, []string{"ccu-lane-boat"}) {
+		t.Errorf("status --provider boat = %v, want only the Boat workspace", got)
+	}
+
+	flags := selection{config: cfgPath}
+	session, err := flags.openNamed("ccu-lane-sprite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := session.Provider.(*sprites.Provider); !ok || session.Kind != sprites.Name {
+		t.Errorf("openNamed(ccu-lane-sprite) = %s %T, want the Sprites provider that recorded it", session.Kind, session.Provider)
 	}
 }

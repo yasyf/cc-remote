@@ -253,8 +253,10 @@ returns both refusals if that create fails too, after removing what it left.
 Any other refusal fails as before, and leaving `overflow` out turns it off. A
 command given a workspace name or machine ID without `--provider` acts on the
 provider that recorded it, so steps, suspend, resume, and destroy reach an
-overflow workspace after `overflow` is removed, and `status` lists the overflow
-provider's workspaces while it is configured.
+overflow workspace after `overflow` is removed. Without `--provider`, `status`
+lists the workspaces of every provider the config lists. To turn overflow off,
+remove `overflow` but keep that provider under `providers` until `status` lists
+none of its workspaces.
 
 ## Measure the complete startup path
 

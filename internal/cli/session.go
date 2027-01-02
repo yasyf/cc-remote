@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -446,7 +448,7 @@ func newStatusCmd() *cobra.Command {
 	var flags selection
 	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Print recorded workspaces as JSON, with the overflow provider's unless --provider names one",
+		Short: "Print recorded workspaces as JSON, of every configured provider unless --provider names one",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			explicit := flags.provider != ""
@@ -454,20 +456,13 @@ func newStatusCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			status, err := session.Status()
+			kinds := []string{session.Kind}
+			if !explicit {
+				kinds = slices.Collect(maps.Keys(session.Config.Providers))
+			}
+			status, err := session.Status(kinds)
 			if err != nil {
 				return err
-			}
-			if !explicit && session.Config.Overflow != "" {
-				overflow, err := openOverflow(session)
-				if err != nil {
-					return err
-				}
-				more, err := overflow.Status()
-				if err != nil {
-					return err
-				}
-				status.Workspaces = append(status.Workspaces, more.Workspaces...)
 			}
 			return emit(cmd.OutOrStdout(), status)
 		},

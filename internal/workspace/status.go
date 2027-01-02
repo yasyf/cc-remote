@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/yasyf/cc-remote/internal/state"
@@ -17,8 +18,8 @@ type Status struct {
 	Checks     map[string]string `json:"checks,omitempty"`
 }
 
-func (s *Session) Status() (*Status, error) {
-	records, err := s.records()
+func (s *Session) Status(kinds []string) (*Status, error) {
+	records, err := s.records(kinds)
 	if err != nil {
 		return nil, err
 	}
@@ -26,7 +27,7 @@ func (s *Session) Status() (*Status, error) {
 	return status, nil
 }
 
-func (s *Session) records() ([]Record, error) {
+func (s *Session) records(kinds []string) ([]Record, error) {
 	dir := filepath.Dir(s.State.Workspace("x"))
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
@@ -45,7 +46,7 @@ func (s *Session) records() ([]Record, error) {
 		if _, err := state.Load(s.State.Workspace(name), &record); err != nil {
 			return nil, err
 		}
-		if record.Provider == s.Kind && record.Profile == s.Profile {
+		if slices.Contains(kinds, record.Provider) && record.Profile == s.Profile {
 			records = append(records, record)
 		}
 	}
