@@ -26,6 +26,11 @@ type record struct {
 func (r Records) path(id string) string     { return filepath.Join(r.Dir, id+".json") }
 func (r Records) lockPath(id string) string { return r.path(id) + ".lock" }
 
+func (r Records) Has(id string) bool {
+	_, err := os.Stat(r.path(id))
+	return err == nil
+}
+
 func (r Records) withLock(id string, fn func() error) (err error) {
 	if err := os.MkdirAll(r.Dir, 0o700); err != nil {
 		return err

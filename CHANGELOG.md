@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **A config's optional `overflow` names a second provider that `cc-remote pool claim` creates on when the default provider refuses the create because its start window is full.** The claim starts no warm pool fill on that provider, and when its create fails too the claim removes what it left and returns both refusals, so a caller that holds work until the default provider's `freesAt` still reads it. Any other refusal fails as before, and leaving `overflow` out keeps today's behavior.
+- **Commands given a workspace name or machine ID without `--provider`, such as `step`, `keys push`, `suspend`, `resume` and `destroy`, act on the provider that recorded it, and `step watch` follows each machine on its own provider.** Without `--provider`, `status` lists the workspaces of every provider the config lists, so an overflow workspace stays listed after `overflow` is removed until it is destroyed.
 - **`cc-remote keys push --only github,aws` pushes just the named `orca.keys`, so a machine that runs one build or test gets only the keys the build reads, not every key a worker gets.**
 - **Every create, resume and reuse now saves its phase times to `phases/<workspace>.log` in the state directory, with how many times Boat answered that the box was restoring during each phase.** They went only to stderr before, which a caller such as ccu drops when the start succeeds.
 

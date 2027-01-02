@@ -3,7 +3,6 @@ package cli
 import (
 	"bufio"
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -21,6 +20,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/yasyf/cc-remote/internal/config"
 	"github.com/yasyf/cc-remote/internal/frontends/orca"
 	"github.com/yasyf/cc-remote/internal/providers"
 	"github.com/yasyf/cc-remote/internal/remote"
@@ -105,17 +105,17 @@ type watchKey struct {
 }
 
 type watchRun struct {
-	key    watchKey
-	pid    string
-	offset int
-	cancel context.CancelFunc
+	key      watchKey
+	detacher providers.Detacher
+	pid      string
+	offset   int
+	cancel   context.CancelFunc
 }
 
 type stepWatcher struct {
-	detacher providers.Detacher
-	records  providers.Records
-	enc      *json.Encoder
-	cancel   context.CancelFunc
+	route  machineRoute
+	enc    *json.Encoder
+	cancel context.CancelFunc
 
 	mu       sync.Mutex
 	runs     map[watchKey]*watchRun
@@ -152,7 +152,7 @@ read to its end first and held in the machine's memory, never on its disk, until
 			if !stepID.MatchString(id) {
 				return fmt.Errorf("--id %q must be 1 to 63 lowercase letters, digits and dashes, starting with a letter or digit", id)
 			}
-			provider, records, err := flags.machines()
+			provider, records, err := flags.machines(args[0])
 			if err != nil {
 				return err
 			}
@@ -193,7 +193,7 @@ func newStepAttachCmd() *cobra.Command {
 			if offset < 0 {
 				return fmt.Errorf("--offset %d must be 0 or more", offset)
 			}
-			provider, records, err := flags.machines()
+			provider, records, err := flags.machines(args[0])
 			if err != nil {
 				return err
 			}
@@ -218,7 +218,7 @@ func newStepStatusCmd() *cobra.Command {
 			if !stepID.MatchString(args[1]) {
 				return fmt.Errorf("step id %q is not one step prints", args[1])
 			}
-			provider, records, err := flags.machines()
+			provider, records, err := flags.machines(args[0])
 			if err != nil {
 				return err
 			}
@@ -242,7 +242,7 @@ func newStepStopCmd() *cobra.Command {
 			if !stepID.MatchString(args[1]) {
 				return fmt.Errorf("step id %q is not one step prints", args[1])
 			}
-			provider, records, err := flags.machines()
+			provider, records, err := flags.machines(args[0])
 			if err != nil {
 				return err
 			}
@@ -265,28 +265,54 @@ errors as tagged JSON lines on stdout in a single process. Keep stdin open while
 stdin or canceling the process stops all local streams without killing remote commands.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			provider, records, err := flags.machines()
+			_, route, err := flags.router()
 			if err != nil {
 				return err
 			}
-			return runStepWatch(cmd.Context(), provider, records, cmd.InOrStdin(), cmd.OutOrStdout())
+			return runStepWatch(cmd.Context(), route, cmd.InOrStdin(), cmd.OutOrStdout())
 		},
 	}
 	flags.bind(cmd)
 	return cmd
 }
 
-func (f *selection) machines() (providers.Provider, providers.Records, error) {
+type machineRoute func(machine string) (providers.Provider, providers.Records, error)
+
+func (f *selection) machines(machine string) (providers.Provider, providers.Records, error) {
+	_, route, err := f.router()
+	if err != nil {
+		return nil, providers.Records{}, err
+	}
+	return route(machine)
+}
+
+func (f *selection) router() (*config.Config, machineRoute, error) {
+	explicit := f.provider != ""
 	cfg, err := f.load()
 	if err != nil {
-		return nil, providers.Records{}, err
+		return nil, nil, err
 	}
-	provider, err := openProvider(cfg, f.provider)
-	if err != nil {
-		return nil, providers.Records{}, err
+	records := func(kind string) providers.Records {
+		return providers.Records{Dir: filepath.Join(string(cfg.State()), kind, "machines")}
 	}
-	kind := cmp.Or(f.provider, cfg.Provider)
-	return provider, providers.Records{Dir: filepath.Join(string(cfg.State()), kind, "machines")}, nil
+	opened := map[string]providers.Provider{}
+	return cfg, func(machine string) (providers.Provider, providers.Records, error) {
+		kind := f.provider
+		for other := range cfg.Providers {
+			if !explicit && other != kind && records(other).Has(machine) {
+				kind = other
+			}
+		}
+		if provider, ok := opened[kind]; ok {
+			return provider, records(kind), nil
+		}
+		provider, err := openProvider(cfg, kind)
+		if err != nil {
+			return nil, providers.Records{}, err
+		}
+		opened[kind] = provider
+		return provider, records(kind), nil
+	}, nil
 }
 
 func runStep(ctx context.Context, provider providers.Provider, machine, id string, offset int, argv []string, stdin []byte, out, notes io.Writer) error {
@@ -414,21 +440,16 @@ func runStepStop(ctx context.Context, provider providers.Provider, records provi
 	return stopLegacyStep(ctx, provider, machine, id)
 }
 
-func runStepWatch(ctx context.Context, provider providers.Provider, records providers.Records, in io.Reader, out io.Writer) error {
-	detacher, ok := provider.(providers.Detacher)
-	if !ok {
-		return errors.New("step watch requires a provider with detached commands")
-	}
+func runStepWatch(ctx context.Context, route machineRoute, in io.Reader, out io.Writer) error {
 	watchCtx, watchCancel := context.WithCancel(ctx)
 	defer watchCancel()
 	enc := json.NewEncoder(out)
 	enc.SetEscapeHTML(false)
 	w := &stepWatcher{
-		detacher: detacher,
-		records:  records,
-		enc:      enc,
-		cancel:   watchCancel,
-		runs:     map[watchKey]*watchRun{},
+		route:  route,
+		enc:    enc,
+		cancel: watchCancel,
+		runs:   map[watchKey]*watchRun{},
 	}
 
 	type stdinLine struct {
@@ -527,7 +548,15 @@ func (w *stepWatcher) add(ctx context.Context, req watchCommand) error {
 	if req.Offset < 0 {
 		return w.emitError(req.Machine, req.Step, req.PID, req.Offset, fmt.Sprintf("offset %d must be 0 or more", req.Offset))
 	}
-	pid, err := resolveStepPID(w.records, req.Machine, req.Step, req.PID)
+	provider, records, err := w.route(req.Machine)
+	if err != nil {
+		return w.emitError(req.Machine, req.Step, req.PID, req.Offset, err.Error())
+	}
+	detacher, ok := provider.(providers.Detacher)
+	if !ok {
+		return w.emitError(req.Machine, req.Step, req.PID, req.Offset, "step watch requires a provider with detached commands")
+	}
+	pid, err := resolveStepPID(records, req.Machine, req.Step, req.PID)
 	if err != nil {
 		return w.emitError(req.Machine, req.Step, req.PID, req.Offset, err.Error())
 	}
@@ -538,10 +567,11 @@ func (w *stepWatcher) add(ctx context.Context, req watchCommand) error {
 	}
 	runCtx, runCancel := context.WithCancel(ctx)
 	entry := &watchRun{
-		key:    key,
-		pid:    pid,
-		offset: req.Offset,
-		cancel: runCancel,
+		key:      key,
+		detacher: detacher,
+		pid:      pid,
+		offset:   req.Offset,
+		cancel:   runCancel,
 	}
 	w.runs[key] = entry
 	w.mu.Unlock()
@@ -570,7 +600,7 @@ func (w *stepWatcher) stopAll() {
 
 func (w *stepWatcher) follow(ctx context.Context, entry *watchRun) {
 	defer entry.cancel()
-	exit, err := w.detacher.Follow(ctx, entry.key.machine, entry.pid, entry.offset, func(chunk providers.DetachedChunk) error {
+	exit, err := entry.detacher.Follow(ctx, entry.key.machine, entry.pid, entry.offset, func(chunk providers.DetachedChunk) error {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		if w.runs[entry.key] != entry {

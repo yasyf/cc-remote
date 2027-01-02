@@ -944,7 +944,7 @@ func TestStatusReportsWorkspaces(t *testing.T) {
 	if _, err := h.session.Create(context.Background(), "ws-1", Source{Ref: "main"}); err != nil {
 		t.Fatal(err)
 	}
-	status, err := h.session.Status()
+	status, err := h.session.Status([]string{h.session.Kind})
 	if err != nil {
 		t.Fatal(err)
 	}

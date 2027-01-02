@@ -41,7 +41,9 @@ leftover under that name is confirmed incomplete or unusable, claim removes and 
 reuse errors leave the workspace untouched. With no warm workspace ready it creates a workspace named after
 the lane. Either way it starts a detached orca pool fill to top the pool back up, and prints the workspace,
 its machine, and whether it was warm or created. The caller runs its commands with step and ends with
-destroy, after which the next fill reaps the record.`,
+destroy, after which the next fill reaps the record. When the default provider refuses the create because
+its start window is full and the config names an overflow provider, claim creates the workspace there
+instead, with no fill, and returns both refusals if that create fails too.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			session, err := flags.open()
@@ -108,10 +110,37 @@ func claimWorkspace(ctx context.Context, session *workspace.Session, lane, ref s
 		return poolClaim{Workspace: member.Name, Machine: result.Machine, Allocation: allocationWarm, Replenish: pool.replenish()}, nil
 	}
 	result, err := session.Create(ctx, lane, workspace.Source{Ref: ref})
+	if err != nil && session.Config.Overflow != "" && session.Kind == session.Config.Provider && failureOf(err).Reason == reasonStartWindowExhausted {
+		return overflowWorkspace(ctx, session, lane, ref, err)
+	}
 	if err != nil {
 		return poolClaim{}, err
 	}
 	return poolClaim{Workspace: result.Name, Machine: result.Machine, Allocation: allocationCreated, Replenish: pool.replenish()}, nil
+}
+
+var openOverflow = func(session *workspace.Session) (*workspace.Session, error) {
+	provider, err := openProvider(session.Config, session.Config.Overflow)
+	if err != nil {
+		return nil, err
+	}
+	return workspace.Open(session.Config, provider, session.Config.Overflow, session.Profile, platform(provider.Traits()))
+}
+
+func overflowWorkspace(ctx context.Context, session *workspace.Session, lane, ref string, full error) (poolClaim, error) {
+	overflow, err := openOverflow(session)
+	if err != nil {
+		return poolClaim{}, errors.Join(full, err)
+	}
+	session.Log.Warn("the default provider's start window is full, so the workspace is created on the overflow provider", "lane", lane, "provider", overflow.Kind, "failure", failureOf(full).describe())
+	result, err := overflow.Create(ctx, lane, workspace.Source{Ref: ref})
+	if err != nil {
+		if record, recErr := overflow.Recorded(lane); recErr == nil {
+			err = errors.Join(err, removeBrokenNamed(ctx, overflow, lane, record))
+		}
+		return poolClaim{}, errors.Join(full, err)
+	}
+	return poolClaim{Workspace: result.Name, Machine: result.Machine, Allocation: allocationCreated}, nil
 }
 
 func (p *orcaPool) reuseHeld(ctx context.Context, lane, ref string) (*poolClaim, error) {

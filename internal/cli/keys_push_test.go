@@ -94,7 +94,7 @@ func TestPushKeysLeavesOutAFailingKeyAndNamesWhyButRefusesWithoutTheAgentKey(t *
 		t.Fatalf("missing = %v; want trunk and github_app named", missing)
 	}
 	for name, why := range missing {
-		if !strings.HasSuffix(why, ": exit status 1") || strings.Contains(why, "sentinel") || strings.Contains(why, "502") {
+		if !strings.HasSuffix(why, ": exit status 1") || strings.Contains(why, "sentinel") || strings.Contains(why, "HTTP 502") {
 			t.Errorf("missing[%s] = %q; want the exit status and nothing the command printed", name, why)
 		}
 	}

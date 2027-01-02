@@ -246,6 +246,18 @@ recorded workspace. Cleanup checks the provider's workspace ownership label
 before deleting the machine. Agent environments use their own images,
 independent of build infrastructure.
 
+A config may name an `overflow` provider. When the default provider refuses a
+`pool claim` create because its start window is full, claim creates the
+workspace on the overflow provider instead, starts no warm pool fill there, and
+returns both refusals if that create fails too, after removing what it left.
+Any other refusal fails as before, and leaving `overflow` out turns it off. A
+command given a workspace name or machine ID without `--provider` acts on the
+provider that recorded it, so steps, suspend, resume, and destroy reach an
+overflow workspace after `overflow` is removed. Without `--provider`, `status`
+lists the workspaces of every provider the config lists. To turn overflow off,
+remove `overflow` but keep that provider under `providers` until `status` lists
+none of its workspaces.
+
 ## Measure the complete startup path
 
 Fresh provider creation, tool readiness, checkout readiness, SSH readiness, and

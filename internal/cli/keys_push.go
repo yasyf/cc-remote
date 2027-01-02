@@ -73,14 +73,14 @@ and installs self-refreshing AWS credential_process, git credential helper, and 
 				return err
 			}
 			defer grant.clear()
-			cfg, err := flags.load()
+			cfg, route, err := flags.router()
 			if err != nil {
 				return err
 			}
 			if grant != nil {
 				grant.Repo = githubRepo(cfg.Repository)
 			}
-			provider, err := openProvider(cfg, flags.provider)
+			provider, _, err := route(args[0])
 			if err != nil {
 				return err
 			}
