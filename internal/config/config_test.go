@@ -331,6 +331,8 @@ func TestParseRefusesWhatCannotRun(t *testing.T) {
 		{"no ref", func(s string) string { return strings.Replace(s, "ref: main\n", "", 1) }, "ref"},
 		{"no inventory", func(s string) string { return strings.Replace(s, "inventory: inventory.yaml\n", "", 1) }, "inventory"},
 		{"unknown default provider", func(s string) string { return strings.Replace(s, "provider: fake", "provider: other", 1) }, "provider \"other\""},
+		{"overflow to an unknown provider", func(s string) string { return s + "overflow: other\n" }, "overflow \"other\""},
+		{"overflow to the default provider", func(s string) string { return s + "overflow: fake\n" }, "overflow \"fake\""},
 		{"unknown default profile", func(s string) string { return strings.Replace(s, "profile: lean", "profile: full", 1) }, "profile \"full\""},
 		{"bad checkout", func(s string) string {
 			return strings.Replace(s, "prepare: [true]", "prepare: [true]\n    checkout: deep", 1)

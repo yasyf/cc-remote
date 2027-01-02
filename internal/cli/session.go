@@ -96,6 +96,14 @@ func (f *selection) openRecorded(name string) (*workspace.Session, error) {
 	return workspace.Open(cfg, provider, kind, profile, platform(provider.Traits()))
 }
 
+func (f *selection) openNamed(name string) (*workspace.Session, error) {
+	session, err := f.openRecorded(name)
+	if errors.Is(err, workspace.ErrNotRecorded) {
+		return f.open()
+	}
+	return session, err
+}
+
 func openProvider(cfg *config.Config, kind string) (providers.Provider, error) {
 	section, err := cfg.ProviderSection(kind)
 	if err != nil {
@@ -237,7 +245,7 @@ func newResumeCmd() *cobra.Command {
 			if connection == "" && boat.IsSandboxID(name) {
 				return resumeMachine(cmd.Context(), flags, name, cmd.OutOrStdout())
 			}
-			session, err := flags.open()
+			session, err := flags.openNamed(name)
 			if err != nil {
 				return err
 			}
@@ -285,7 +293,7 @@ cc-remote orca stop closes that forward first.`,
 			if connection == "" && boat.IsSandboxID(name) {
 				return suspendMachine(cmd.Context(), flags, name, cmd.OutOrStdout())
 			}
-			session, err := flags.open()
+			session, err := flags.openNamed(name)
 			if err != nil {
 				return err
 			}
@@ -372,7 +380,7 @@ func newDestroyCmd(runner orca.Runner) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			session, err := flags.open()
+			session, err := flags.openNamed(name)
 			if err != nil {
 				return err
 			}
@@ -408,7 +416,7 @@ deadline the provider returned, which policy may clamp. Only providers with a fi
 like namespace, support it; nothing renews it again on its own.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			session, err := flags.open()
+			session, err := flags.openNamed(args[0])
 			if err != nil {
 				return err
 			}
@@ -429,9 +437,10 @@ func newStatusCmd() *cobra.Command {
 	var flags selection
 	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Print recorded workspaces as JSON",
+		Short: "Print recorded workspaces as JSON, with the overflow provider's unless --provider names one",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			explicit := flags.provider != ""
 			session, err := flags.open()
 			if err != nil {
 				return err
@@ -439,6 +448,17 @@ func newStatusCmd() *cobra.Command {
 			status, err := session.Status()
 			if err != nil {
 				return err
+			}
+			if !explicit && session.Config.Overflow != "" {
+				overflow, err := openOverflow(session)
+				if err != nil {
+					return err
+				}
+				more, err := overflow.Status()
+				if err != nil {
+					return err
+				}
+				status.Workspaces = append(status.Workspaces, more.Workspaces...)
 			}
 			return emit(cmd.OutOrStdout(), status)
 		},

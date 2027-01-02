@@ -322,7 +322,7 @@ func startWatchHarness(t *testing.T, provider providers.Provider, records provid
 		readerDone: make(chan struct{}),
 	}
 	go func() {
-		h.done <- runStepWatch(t.Context(), provider, records, inR, outW)
+		h.done <- runStepWatch(t.Context(), fixedRoute(provider, records), inR, outW)
 	}()
 	go func() {
 		defer close(h.readerDone)
@@ -800,7 +800,7 @@ func TestStepWatchExitsPromptlyOnContextCancelWithoutClosingStdin(t *testing.T) 
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		done <- runStepWatch(ctx, p, records, inR, io.Discard)
+		done <- runStepWatch(ctx, fixedRoute(p, records), inR, io.Discard)
 	}()
 	cancel()
 	select {
@@ -1027,4 +1027,8 @@ func TestStepCLIFlagsAndValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func fixedRoute(provider providers.Provider, records providers.Records) machineRoute {
+	return func(string) (providers.Provider, providers.Records, error) { return provider, records, nil }
 }

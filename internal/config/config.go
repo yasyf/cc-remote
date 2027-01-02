@@ -50,6 +50,7 @@ type Config struct {
 	Repository string               `yaml:"repository"`
 	Ref        string               `yaml:"ref"`
 	Provider   string               `yaml:"provider"`
+	Overflow   string               `yaml:"overflow"`
 	Profile    string               `yaml:"profile"`
 	StateDir   string               `yaml:"state_dir"`
 	Providers  map[string]yaml.Node `yaml:"providers"`
@@ -310,6 +311,9 @@ func (c *Config) validate() error {
 	}
 	if _, ok := c.Profiles[c.Profile]; !ok {
 		return fmt.Errorf("profile %q is not under profiles", c.Profile)
+	}
+	if _, ok := c.Providers[c.Overflow]; c.Overflow != "" && (!ok || c.Overflow == c.Provider) {
+		return fmt.Errorf("overflow %q must name a provider under providers other than provider %q", c.Overflow, c.Provider)
 	}
 	for kind := range c.Providers {
 		if !Identifier.MatchString(kind) {
